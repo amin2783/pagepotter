@@ -1,0 +1,1368 @@
+<?php
+// =============================================================================
+// pagepotter editor: a small in-browser code editor for one website folder
+// https://github.com/amin2783/pagepotter
+// =============================================================================
+// GET / shows the editor; GET|POST ?api=... is the JSON API it talks to; ?asset=css|js
+// serves the editor's own CSS and JS. The code editor libraries are in assets/.
+//
+// Safety, in layers:
+//   - a login page; a signed cookie keeps the browser logged in for 30 days after the
+//     last visit (see "login" below). Nothing else answers without it.
+//   - every path is checked to stay inside the site folder (no "..", no symlinks out),
+//     and the php-fpm pool's open_basedir only lets PHP touch that folder, this editor's
+//     folder and its state folder.
+//   - API calls need the X-Editor header, so another site can't post forms here
+//     with the browser's login cookie (custom headers need a CORS preflight).
+//
+// Settings: setup.sh writes them to /var/lib/pagepotter/config.json (site_root, site_url)
+// and login.json. PAGEPOTTER_STATE points somewhere else, for local testing only (php-fpm
+// clears the environment, so on a server the default always applies).
+// =============================================================================
+declare(strict_types=1);
+
+const EDITOR_VERSION = '0.1.0';
+const MAX_EDIT_BYTES = 2 * 1024 * 1024;   // bigger text files aren't opened in the editor
+const MAX_TREE_ITEMS = 5000;
+const BINARY_EXT     = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp', 'tif', 'tiff',
+                        'mp3', 'wav', 'ogg', 'm4a', 'mp4', 'webm', 'mov', 'mkv', 'avi',
+                        'pdf', 'zip', 'gz', 'tgz', '7z', 'rar', 'woff', 'woff2', 'ttf', 'otf', 'eot',
+                        'exe', 'dll', 'so', 'bin', 'iso', 'psd', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
+
+$STATE  = rtrim((string)(getenv('PAGEPOTTER_STATE') ?: '/var/lib/pagepotter'), '/');
+$CONFIG = json_decode((string)@file_get_contents("$STATE/config.json"), true);
+if (!is_array($CONFIG) || !is_string($CONFIG['site_root'] ?? null) || !is_string($CONFIG['site_url'] ?? null)) {
+    http_response_code(503);
+    header('Content-Type: text/plain; charset=utf-8');
+    exit("pagepotter isn't set up yet. Run setup.sh on the server.\n");
+}
+$ROOT = rtrim($CONFIG['site_root'], '/');
+$SITE = rtrim($CONFIG['site_url'], '/');
+$ROOT_REAL = realpath($ROOT);
+
+header('X-Frame-Options: DENY');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: same-origin');
+header('Cache-Control: no-store');
+
+// --- login --------------------------------------------------------------------------------
+// A login page and a signed cookie, so a computer stays logged in. The cookie runs out
+// SESSION_DAYS after the last visit; every visit renews it. login.json (written by
+// setup.sh) holds the username, a bcrypt hash of the password and a random
+// secret. The cookie's signature covers the password hash, so setting a new password
+// signs out every browser.
+const SESSION_DAYS = 30;
+const RENEW_AFTER  = 600;   // seconds; re-issue the cookie at most this often
+const MAX_FAILS    = 10;    // wrong passwords allowed per IP address...
+const FAIL_WINDOW  = 900;   // ...in this many seconds
+
+$HTTPS  = !in_array((string)($_SERVER['HTTPS'] ?? ''), ['', 'off'], true);
+$COOKIE = $HTTPS ? '__Host-pp_login' : 'pp_login';   // __Host-: only this site, https only
+
+function login_config(): ?array
+{
+    global $STATE;
+    $raw = @file_get_contents("$STATE/login.json");
+    $c = $raw === false ? null : json_decode($raw, true);
+    $ok = is_array($c) && is_string($c['user'] ?? null) && is_string($c['hash'] ?? null)
+        && is_string($c['secret'] ?? null) && strlen($c['secret']) >= 32;
+    return $ok ? $c : null;
+}
+
+function token_sig(array $c, string $user, int $exp): string
+{
+    return hash_hmac('sha256', "$user|$exp|{$c['hash']}", $c['secret']);
+}
+
+/** When a valid login cookie runs out (unix time), or 0 if it isn't valid. */
+function token_expiry(array $c, string $token): int
+{
+    $p = explode('.', $token);
+    if (count($p) !== 3 || !ctype_digit($p[1])) {
+        return 0;
+    }
+    $user = base64_decode(strtr($p[0], '-_', '+/'), true);
+    $exp = (int)$p[1];
+    if ($user !== $c['user'] || $exp < time() || $exp > time() + SESSION_DAYS * 86400 + 60) {
+        return 0;
+    }
+    return hash_equals(token_sig($c, $user, $exp), $p[2]) ? $exp : 0;
+}
+
+function set_login_cookie(string $value, int $expires): void
+{
+    global $COOKIE, $HTTPS;
+    setcookie($COOKIE, $value, ['expires' => $expires, 'path' => '/', 'secure' => $HTTPS,
+                                'httponly' => true, 'samesite' => 'Lax']);
+}
+
+function issue_login_cookie(array $c): void
+{
+    $exp = time() + SESSION_DAYS * 86400;
+    $user = rtrim(strtr(base64_encode($c['user']), '+/', '-_'), '=');
+    set_login_cookie($user . '.' . $exp . '.' . token_sig($c, $c['user'], $exp), $exp);
+}
+
+/** Wrong passwords from this IP in the last FAIL_WINDOW seconds (after adding one, if $add). */
+function recent_fails(string $ip, bool $add = false): int
+{
+    global $STATE;
+    $f = @fopen("$STATE/fails.json", 'c+');
+    if (!$f) {
+        return 0;
+    }
+    flock($f, LOCK_EX);
+    $all = json_decode((string)stream_get_contents($f), true);
+    $all = is_array($all) ? $all : [];
+    $cutoff = time() - FAIL_WINDOW;
+    foreach ($all as $k => $times) {
+        $all[$k] = array_values(array_filter((array)$times, fn($t) => is_int($t) && $t > $cutoff));
+        if (!$all[$k]) {
+            unset($all[$k]);
+        }
+    }
+    if ($add) {
+        $all[$ip][] = time();
+    }
+    ftruncate($f, 0);
+    rewind($f);
+    fwrite($f, json_encode($all));
+    flock($f, LOCK_UN);
+    fclose($f);
+    return count($all[$ip] ?? []);
+}
+
+$login = login_config();
+if ($login === null) {
+    http_response_code(503);
+    header('Content-Type: text/plain; charset=utf-8');
+    exit("The editor login isn't set up. Run setup.sh on the server.\n");
+}
+
+if (isset($_GET['logout'])) {
+    set_login_cookie('', 1);
+    header('Location: ./', true, 303);
+    exit;
+}
+
+$user = '';
+$loginError = '';
+$exp = token_expiry($login, (string)($_COOKIE[$COOKIE] ?? ''));
+if ($exp > 0) {
+    $user = $login['user'];
+    if (time() - ($exp - SESSION_DAYS * 86400) > RENEW_AFTER) {
+        issue_login_cookie($login);   // another 30 days from now
+    }
+} elseif (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['login'])) {
+    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '');
+    $origin = (string)($_SERVER['HTTP_ORIGIN'] ?? '');
+    $host = (string)($_SERVER['HTTP_HOST'] ?? '');
+    if ($origin !== '' && parse_url($origin, PHP_URL_HOST) !== parse_url("//$host", PHP_URL_HOST)) {
+        $loginError = 'Please log in from this page.';
+    } elseif (recent_fails($ip) >= MAX_FAILS) {
+        $loginError = 'Too many wrong tries. Wait 15 minutes, then try again.';
+    } else {
+        $nameOk = hash_equals($login['user'], (string)($_POST['user'] ?? ''));
+        $passOk = password_verify((string)($_POST['pass'] ?? ''), $login['hash']);   // always run: same timing
+        if ($nameOk && $passOk) {
+            issue_login_cookie($login);
+            header('Location: ./', true, 303);
+            exit;
+        }
+        recent_fails($ip, true);
+        usleep(700000);
+        $loginError = 'Wrong username or password.';
+    }
+}
+
+if ($user === '') {
+    if (isset($_GET['api']) || isset($_GET['asset'])) {
+        http_response_code(401);
+        header('Content-Type: application/json; charset=utf-8');
+        exit(json_encode(['error' => 'You were logged out. Log in again in a new tab, then save here again.']));
+    }
+    login_page($loginError);
+}
+
+function login_page(string $error): never
+{
+    global $SITE;
+    $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
+    $err = $error === '' ? '' : '<p class="err" role="alert">' . htmlspecialchars($error) . '</p>';
+    $days = SESSION_DAYS;
+    header('Content-Type: text/html; charset=utf-8');
+    echo <<<HTML
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Log in · Editor · $host</title>
+<style>
+:root { --bg: #f6f7f9; --panel: #fff; --line: #dfe3e8; --text: #1d2330; --muted: #667085; --accent: #2f6fde;
+        --accent-text: #fff; --err: #cf222e; --err-bg: #ffebe9; color-scheme: light; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #16181d; --panel: #1e2128; --line: #2d313a; --text: #e6e8ec; --muted: #8b93a1; --accent: #4c8dff;
+          --accent-text: #0d1117; --err: #ff7b72; --err-bg: #3a1d1d; color-scheme: dark; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px; background: var(--bg); color: var(--text);
+       font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+form { width: 100%; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 24px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+.sub { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
+label { display: block; font-size: 14px; margin: 12px 0 4px; }
+input { width: 100%; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+button { width: 100%; margin-top: 18px; font: inherit; font-weight: 600; padding: 9px; border: 0; border-radius: 6px;
+         background: var(--accent); color: var(--accent-text); cursor: pointer; }
+.err { background: var(--err-bg); color: var(--err); border-radius: 6px; padding: 8px 10px; margin: 0 0 6px; font-size: 14px; }
+.note { color: var(--muted); font-size: 13px; margin: 14px 0 0; }
+</style>
+</head>
+<body>
+<form method="post" action="./">
+  <h1>Code editor</h1>
+  <p class="sub">for $host</p>
+  $err
+  <input type="hidden" name="login" value="1">
+  <label for="user">Username</label>
+  <input id="user" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+  <label for="pass">Password</label>
+  <input id="pass" name="pass" type="password" autocomplete="current-password" required>
+  <button type="submit">Log in</button>
+  <p class="note">This computer stays logged in for $days days after your last visit.</p>
+</form>
+</body>
+</html>
+HTML;
+    exit;
+}
+
+final class ApiError extends Exception
+{
+    public function __construct(public int $status, string $message)
+    {
+        parent::__construct($message);
+    }
+}
+
+function out(array $data): never
+{
+    echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
+function fail(int $status, string $message): never
+{
+    http_response_code($status);
+    out(['error' => $message]);
+}
+
+// --- paths --------------------------------------------------------------------------------
+
+/** Normalise a path relative to ROOT: forward slashes, no empty or "." parts, never "..". */
+function clean_rel(string $rel): string
+{
+    $rel = str_replace('\\', '/', $rel);
+    if (str_contains($rel, "\0")) {
+        throw new ApiError(400, 'Bad path');
+    }
+    $parts = [];
+    foreach (explode('/', $rel) as $p) {
+        if ($p === '' || $p === '.') {
+            continue;
+        }
+        if ($p === '..') {
+            throw new ApiError(400, 'Paths with ".." are not allowed');
+        }
+        $parts[] = $p;
+    }
+    return implode('/', $parts);
+}
+
+function inside_root(string $real): bool
+{
+    global $ROOT_REAL;
+    return $real === $ROOT_REAL || str_starts_with($real, $ROOT_REAL . '/');
+}
+
+/** Absolute path of something that must already exist inside ROOT. */
+function existing(string $rel): string
+{
+    global $ROOT_REAL;
+    $rel = clean_rel($rel);
+    $real = realpath($rel === '' ? $ROOT_REAL : $ROOT_REAL . '/' . $rel);
+    if ($real === false) {
+        throw new ApiError(404, "Not found: /$rel");
+    }
+    if (!inside_root($real)) {
+        throw new ApiError(403, 'That is outside the website folder');
+    }
+    return $real;
+}
+
+function check_name(string $name): void
+{
+    if ($name === '' || $name === '.' || $name === '..' || strlen($name) > 150
+        || preg_match('/[\x00-\x1f\/\\\\]/', $name)) {
+        throw new ApiError(400, "\"$name\" can't be used as a name");
+    }
+}
+
+/** Absolute path for something new: its folder must exist inside ROOT, the name must be free. */
+function fresh(string $rel): string
+{
+    $rel = clean_rel($rel);
+    if ($rel === '') {
+        throw new ApiError(400, 'A name is needed');
+    }
+    $slash = strrpos($rel, '/');
+    $parentRel = $slash === false ? '' : substr($rel, 0, $slash);
+    $name = $slash === false ? $rel : substr($rel, $slash + 1);
+    check_name($name);
+    $dir = existing($parentRel);
+    if (!is_dir($dir)) {
+        throw new ApiError(400, "/$parentRel is not a folder");
+    }
+    $path = $dir . '/' . $name;
+    if (file_exists($path) || is_link($path)) {
+        throw new ApiError(409, "/$rel already exists");
+    }
+    return $path;
+}
+
+function rel_of(string $abs): string
+{
+    global $ROOT_REAL;
+    return ltrim(substr($abs, strlen($ROOT_REAL)), '/');
+}
+
+function ext_of(string $path): string
+{
+    return strtolower(pathinfo($path, PATHINFO_EXTENSION));
+}
+
+/** Text we can show in the editor: not a known binary type, no NUL bytes, valid UTF-8. */
+function is_text_file(string $path): bool
+{
+    if (in_array(ext_of($path), BINARY_EXT, true)) {
+        return false;
+    }
+    $head = (string)@file_get_contents($path, false, null, 0, 8192);
+    return !str_contains($head, "\0");
+}
+
+// --- operations ---------------------------------------------------------------------------
+
+function tree(): array
+{
+    global $ROOT_REAL;
+    $count = 0;
+    $walk = function (string $dir, string $rel, int $depth) use (&$walk, &$count): array {
+        $items = [];
+        $names = @scandir($dir);
+        if ($names === false) {
+            return [];
+        }
+        foreach ($names as $n) {
+            if ($n === '.' || $n === '..' || str_starts_with($n, '.~')) {   // .~ = our own temp files
+                continue;
+            }
+            $p = "$dir/$n";
+            if (is_link($p)) {
+                continue;   // could point anywhere; leave symlinks alone
+            }
+            if (++$count > MAX_TREE_ITEMS) {
+                break;
+            }
+            $r = $rel === '' ? $n : "$rel/$n";
+            if (is_dir($p)) {
+                $items[] = ['name' => $n, 'path' => $r, 'dir' => true,
+                            'children' => $depth < 15 ? $walk($p, $r, $depth + 1) : []];
+            } else {
+                $items[] = ['name' => $n, 'path' => $r, 'dir' => false, 'size' => @filesize($p) ?: 0];
+            }
+        }
+        usort($items, fn($a, $b) => ($b['dir'] <=> $a['dir']) ?: strnatcasecmp($a['name'], $b['name']));
+        return $items;
+    };
+    return $walk($ROOT_REAL, '', 0);
+}
+
+function read_file(string $rel): never
+{
+    $p = existing($rel);
+    if (!is_file($p)) {
+        throw new ApiError(400, 'That is a folder, not a file');
+    }
+    $size = (int)filesize($p);
+    if (!is_text_file($p)) {
+        out(['path' => rel_of($p), 'binary' => true, 'size' => $size]);
+    }
+    if ($size > MAX_EDIT_BYTES) {
+        throw new ApiError(413, 'This file is too big to edit here (over 2 MB)');
+    }
+    $content = (string)file_get_contents($p);
+    if (!preg_match('//u', $content)) {
+        out(['path' => rel_of($p), 'binary' => true, 'size' => $size]);   // not UTF-8 text
+    }
+    out(['path' => rel_of($p), 'content' => $content, 'hash' => sha1($content), 'size' => $size]);
+}
+
+/** Replace a file's contents in one step, so the website never serves a half-written file. */
+function write_file(string $path, string $content): void
+{
+    $perm = file_exists($path) ? (fileperms($path) & 0777) : 0644;
+    $tmp = dirname($path) . '/.~' . basename($path) . '.' . bin2hex(random_bytes(4)) . '.tmp';
+    if (@file_put_contents($tmp, $content, LOCK_EX) !== false) {
+        @chmod($tmp, $perm ?: 0644);
+        if (@rename($tmp, $path)) {
+            return;
+        }
+        @unlink($tmp);
+    }
+    // The folder isn't writable but maybe the file is: write it in place.
+    if (@file_put_contents($path, $content, LOCK_EX) === false) {
+        throw new ApiError(500, 'Could not save: no permission to write ' . '/' . rel_of($path));
+    }
+}
+
+/** For PHP files: the first syntax error, if any. Saving still happens either way. */
+function lint(string $path, string $code): ?array
+{
+    if (!preg_match('/\.(php\d?|phtml)$/i', $path) || !function_exists('token_get_all')) {
+        return null;
+    }
+    try {
+        token_get_all($code, TOKEN_PARSE);
+        return null;
+    } catch (ParseError $e) {
+        return ['line' => $e->getLine(), 'message' => $e->getMessage()];
+    }
+}
+
+function save(array $in): never
+{
+    $p = existing((string)($in['path'] ?? ''));
+    if (!is_file($p)) {
+        throw new ApiError(400, 'That is a folder, not a file');
+    }
+    $content = $in['content'] ?? null;
+    if (!is_string($content)) {
+        throw new ApiError(400, 'Nothing to save');
+    }
+    if (strlen($content) > MAX_EDIT_BYTES) {
+        throw new ApiError(413, 'Too big to save from here (over 2 MB)');
+    }
+    $base = $in['base'] ?? null;
+    if (empty($in['force']) && is_string($base) && sha1_file($p) !== $base) {
+        throw new ApiError(409, 'This file was changed somewhere else since you opened it');
+    }
+    write_file($p, $content);
+    clearstatcache();
+    out(['ok' => true, 'path' => rel_of($p), 'hash' => sha1($content), 'lint' => lint($p, $content)]);
+}
+
+function create(array $in): never
+{
+    $p = fresh((string)($in['path'] ?? ''));
+    if (($in['type'] ?? 'file') === 'dir') {
+        if (!@mkdir($p, 0755)) {
+            throw new ApiError(500, 'Could not make the folder (permissions?)');
+        }
+    } else {
+        if (@file_put_contents($p, '') === false) {
+            throw new ApiError(500, 'Could not make the file (permissions?)');
+        }
+        @chmod($p, 0644);
+    }
+    out(['ok' => true, 'path' => rel_of($p)]);
+}
+
+function rename_item(array $in): never
+{
+    $from = existing((string)($in['from'] ?? ''));
+    if (rel_of($from) === '') {
+        throw new ApiError(400, "The main folder can't be renamed");
+    }
+    $to = fresh((string)($in['to'] ?? ''));
+    if (is_dir($from) && str_starts_with($to . '/', $from . '/')) {
+        throw new ApiError(400, "A folder can't be moved inside itself");
+    }
+    if (!@rename($from, $to)) {
+        throw new ApiError(500, 'Could not rename (permissions?)');
+    }
+    out(['ok' => true, 'path' => rel_of($to)]);
+}
+
+function remove_tree(string $path): void
+{
+    if (is_link($path) || !is_dir($path)) {
+        if (!@unlink($path)) {
+            throw new ApiError(500, 'Could not delete /' . rel_of($path));
+        }
+        return;
+    }
+    foreach (scandir($path) ?: [] as $n) {
+        if ($n !== '.' && $n !== '..') {
+            remove_tree("$path/$n");
+        }
+    }
+    if (!@rmdir($path)) {
+        throw new ApiError(500, 'Could not delete /' . rel_of($path));
+    }
+}
+
+function delete_item(array $in): never
+{
+    $rel = clean_rel((string)($in['path'] ?? ''));
+    if ($rel === '') {
+        throw new ApiError(400, "The main folder can't be deleted");
+    }
+    global $ROOT_REAL;
+    $path = $ROOT_REAL . '/' . $rel;
+    if (is_link($path)) {                       // delete the link itself, never what it points to
+        $parent = existing(dirname($rel) === '.' ? '' : dirname($rel));
+        if (!@unlink($parent . '/' . basename($rel))) {
+            throw new ApiError(500, 'Could not delete');
+        }
+        out(['ok' => true]);
+    }
+    remove_tree(existing($rel));
+    out(['ok' => true]);
+}
+
+function upload(): never
+{
+    $dirRel = clean_rel((string)($_POST['dir'] ?? ''));
+    $dir = existing($dirRel);
+    if (!is_dir($dir)) {
+        throw new ApiError(400, "/$dirRel is not a folder");
+    }
+    $overwrite = ($_POST['overwrite'] ?? '') === '1';
+    $files = $_FILES['files'] ?? null;
+    if (!$files || !is_array($files['name'])) {
+        throw new ApiError(400, 'No files received (maybe too big? The limit is 50 MB)');
+    }
+    $done = [];
+    $errors = [];
+    foreach ($files['name'] as $i => $name) {
+        $name = basename(str_replace('\\', '/', (string)$name));
+        try {
+            if ($files['error'][$i] !== UPLOAD_ERR_OK) {
+                $why = in_array($files['error'][$i], [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)
+                    ? 'too big' : 'upload error ' . $files['error'][$i];
+                throw new ApiError(400, "$name: $why");
+            }
+            check_name($name);
+            $target = $dir . '/' . $name;
+            $rel = ltrim("$dirRel/$name", '/');
+            if (file_exists($target)) {
+                if (!$overwrite || is_dir($target)) {
+                    throw new ApiError(409, "$name already exists");
+                }
+            } else {
+                $target = fresh($rel);
+            }
+            if (!move_uploaded_file($files['tmp_name'][$i], $target)) {
+                throw new ApiError(500, "$name: could not store it (permissions?)");
+            }
+            @chmod($target, 0644);
+            $done[] = $rel;
+        } catch (ApiError $e) {
+            $errors[] = $e->getMessage();
+        }
+    }
+    out(['ok' => !$errors, 'uploaded' => $done, 'errors' => $errors]);
+}
+
+function api(string $op): never
+{
+    header('Content-Type: application/json; charset=utf-8');
+    global $ROOT_REAL;
+    if ($ROOT_REAL === false || !is_dir($ROOT_REAL)) {
+        fail(500, 'The website folder is missing on the server');
+    }
+    if (($_SERVER['HTTP_X_EDITOR'] ?? '') !== '1') {
+        fail(403, 'Missing X-Editor header');
+    }
+    $post = ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST';
+    $in = [];
+    if ($post && str_starts_with((string)($_SERVER['CONTENT_TYPE'] ?? ''), 'application/json')) {
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (!is_array($in)) {
+            fail(400, 'Bad request body');
+        }
+    }
+    $writes = ['save', 'create', 'rename', 'delete', 'upload'];
+    if (in_array($op, $writes, true) && !$post) {
+        fail(405, 'Use POST');
+    }
+    try {
+        match ($op) {
+            'tree'   => out(['tree' => tree()]),
+            'read'   => read_file((string)($_GET['path'] ?? '')),
+            'save'   => save($in),
+            'create' => create($in),
+            'rename' => rename_item($in),
+            'delete' => delete_item($in),
+            'upload' => upload(),
+            default  => fail(404, 'Unknown action'),
+        };
+    } catch (ApiError $e) {
+        fail($e->status, $e->getMessage());
+    } catch (Throwable $e) {
+        error_log('pagepotter: ' . $e);
+        fail(500, 'Something went wrong on the server: ' . $e->getMessage());
+    }
+}
+
+if (isset($_GET['api'])) {
+    api((string)$_GET['api']);
+}
+
+// The editor's own CSS and JS live at the end of this file and are served as separate files
+// with the content's hash in the URL, so the browser keeps them for a year and only fetches
+// them again after an update (the hash changes, so the URL does too).
+if (isset($_GET['asset'])) {
+    $kind = (string)$_GET['asset'];
+    if (!in_array($kind, ['css', 'js'], true)) {
+        http_response_code(404);
+        exit;
+    }
+    header($kind === 'css' ? 'Content-Type: text/css; charset=utf-8' : 'Content-Type: text/javascript; charset=utf-8');
+    if (($_GET['v'] ?? '') === asset_version($kind)) {
+        header('Cache-Control: private, max-age=31536000, immutable');
+    } else {
+        header('Cache-Control: no-cache');   // old or missing version: don't pin it
+    }
+    echo asset_body($kind);
+    exit;
+}
+
+function asset_body(string $kind): string
+{
+    return $kind === 'css' ? editor_css() : editor_js();
+}
+
+function asset_version(string $kind): string
+{
+    static $v = [];
+    return $v[$kind] ??= substr(sha1(asset_body($kind)), 0, 12);
+}
+
+// --- the page -----------------------------------------------------------------------------
+
+header('Content-Type: text/html; charset=utf-8');
+$config = json_encode(['site' => $SITE, 'user' => $user, 'version' => EDITOR_VERSION],
+                      JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
+$host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
+$cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a long cache
+?>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Editor · <?= $host ?></title>
+<link rel="stylesheet" href="<?= $cm ?>/codemirror.min.css">
+<link rel="stylesheet" href="<?= $cm ?>/theme/material-darker.min.css">
+<link rel="stylesheet" href="<?= $cm ?>/addon/dialog/dialog.min.css">
+<link rel="stylesheet" href="<?= $cm ?>/addon/hint/show-hint.min.css">
+<link rel="stylesheet" href="?asset=css&amp;v=<?= asset_version('css') ?>">
+</head>
+<body>
+<header class="bar">
+  <button id="sideBtn" title="Show or hide the file list" aria-pressed="true">Files</button>
+  <span class="brand"><?= $host ?></span>
+  <span id="filePath" class="path">no file open</span>
+  <span id="dirty" class="dirty" title="Not saved yet" hidden>●</span>
+  <span class="grow"></span>
+  <span id="status" class="status" role="status"></span>
+  <button id="saveBtn" class="primary" disabled title="Save (Ctrl+S)">Save <kbd>Ctrl+S</kbd></button>
+  <button id="previewBtn" aria-pressed="false" title="Show the page next to the code">Preview</button>
+  <a id="siteLink" class="btn" target="_blank" rel="noopener" title="Open the website in a new tab">Site ↗</a>
+  <a id="logoutBtn" class="btn" href="?logout=1" title="Log out on this computer">Log out</a>
+</header>
+<main class="layout" id="layout">
+  <aside class="side" id="side">
+    <div class="side-tools">
+      <button id="newFileBtn" title="New file in the selected folder">+ File</button>
+      <button id="newDirBtn" title="New folder in the selected folder">+ Folder</button>
+      <button id="uploadBtn" title="Upload images or other files (or drag them onto the list)">Upload</button>
+      <button id="refreshBtn" title="Reload the file list">↻</button>
+      <div class="where" id="where"></div>
+      <input type="file" id="uploadInput" multiple hidden>
+    </div>
+    <div class="tree" id="tree" role="tree"></div>
+    <div class="side-hint">Emmet: type <code>!</code> or <code>ul>li*3</code> then <kbd>Tab</kbd><br>Suggestions: <kbd>Enter</kbd> picks, <kbd>Esc</kbd> closes, <kbd>Ctrl+Space</kbd> opens</div>
+  </aside>
+  <section class="editor-wrap">
+    <div id="editor"></div>
+    <div id="lintBar" class="lint" hidden></div>
+    <div id="empty" class="empty">Pick a file on the left, or make a new one with “+ File”.</div>
+  </section>
+  <div class="splitter" id="splitter" hidden title="Drag to resize"></div>
+  <section class="preview" id="preview" hidden>
+    <div class="preview-bar">
+      <span class="url" id="previewUrl"></span>
+      <button id="reloadBtn" title="Reload the preview">↻</button>
+      <a id="popBtn" class="btn" target="_blank" rel="noopener" title="Open this page in a new tab">↗</a>
+    </div>
+    <iframe id="frame" title="Page preview"></iframe>
+  </section>
+</main>
+
+<script src="<?= $cm ?>/codemirror.min.js"></script>
+<script src="<?= $cm ?>/mode/xml/xml.min.js"></script>
+<script src="<?= $cm ?>/mode/javascript/javascript.min.js"></script>
+<script src="<?= $cm ?>/mode/css/css.min.js"></script>
+<script src="<?= $cm ?>/mode/htmlmixed/htmlmixed.min.js"></script>
+<script src="<?= $cm ?>/mode/clike/clike.min.js"></script>
+<script src="<?= $cm ?>/mode/php/php.min.js"></script>
+<script src="<?= $cm ?>/mode/markdown/markdown.min.js"></script>
+<script src="<?= $cm ?>/addon/edit/closetag.min.js"></script>
+<script src="<?= $cm ?>/addon/edit/closebrackets.min.js"></script>
+<script src="<?= $cm ?>/addon/edit/matchbrackets.min.js"></script>
+<script src="<?= $cm ?>/addon/selection/active-line.min.js"></script>
+<script src="<?= $cm ?>/addon/comment/comment.min.js"></script>
+<script src="<?= $cm ?>/addon/dialog/dialog.min.js"></script>
+<script src="<?= $cm ?>/addon/search/searchcursor.min.js"></script>
+<script src="<?= $cm ?>/addon/search/search.min.js"></script>
+<script src="<?= $cm ?>/addon/search/jump-to-line.min.js"></script>
+<script src="<?= $cm ?>/addon/hint/show-hint.min.js"></script>
+<script src="<?= $cm ?>/addon/hint/xml-hint.min.js"></script>
+<script src="<?= $cm ?>/addon/hint/html-hint.min.js"></script>
+<script src="<?= $cm ?>/addon/hint/css-hint.min.js"></script>
+<script src="<?= $cm ?>/addon/hint/javascript-hint.min.js"></script>
+<script src="assets/emmet-codemirror-1.2.4/browser.min.js"></script>
+<script>window.PP_CONFIG = <?= $config ?>;</script>
+<script src="?asset=js&amp;v=<?= asset_version('js') ?>"></script>
+</body>
+</html>
+<?php
+// --- the editor's CSS and JS (served by ?asset=css / ?asset=js) ---------------------------
+
+function editor_css(): string
+{
+    return <<<'EDITOR_CSS_END'
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --line: #dfe3e8; --text: #1d2330; --muted: #667085;
+  --accent: #2f6fde; --accent-text: #ffffff; --hover: #eef2f7; --active: #dde8fb;
+  --ok: #1a7f37; --warn: #9a6700; --err: #cf222e; --err-bg: #ffebe9; --lint-line: rgba(207, 34, 46, .12);
+  --mark: rgba(47, 111, 222, .14);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16181d; --panel: #1e2128; --line: #2d313a; --text: #e6e8ec; --muted: #8b93a1;
+    --accent: #4c8dff; --accent-text: #0d1117; --hover: #262a33; --active: #23344f;
+    --ok: #3fb950; --warn: #d29922; --err: #ff7b72; --err-bg: #3a1d1d; --lint-line: rgba(255, 123, 114, .16);
+    --mark: rgba(76, 141, 255, .22);
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+       display: flex; flex-direction: column; overflow: hidden; }
+button, .btn { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+       padding: 4px 10px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+button:hover:not(:disabled), .btn:hover { background: var(--hover); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+button[aria-pressed="true"] { background: var(--active); border-color: var(--accent); }
+kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; opacity: .75; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+.bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); min-height: 46px; }
+.brand { font-weight: 700; }
+.path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--muted);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.path.open { color: var(--text); }
+.dirty { color: var(--warn); font-size: 18px; line-height: 1; }
+.grow { flex: 1; }
+.status { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
+.status.ok { color: var(--ok); } .status.warn { color: var(--warn); } .status.err { color: var(--err); }
+
+.layout { flex: 1; display: flex; min-height: 0; }
+.side { width: 250px; flex: none; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); min-height: 0; }
+.side.hidden { display: none; }
+.side-tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); }
+.side-tools button { padding: 3px 8px; font-size: 13px; }
+.where { width: 100%; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree { flex: 1; overflow: auto; padding: 4px 0; user-select: none; }
+.tree.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.row { display: flex; align-items: center; gap: 6px; height: 26px; padding-right: 6px; cursor: pointer; font-size: 13.5px; white-space: nowrap; }
+.row:hover { background: var(--hover); }
+.row.active { background: var(--active); }
+.row.cwd .name { font-weight: 600; }
+.row .name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.row .twist { width: 12px; text-align: center; color: var(--muted); flex: none; }
+.row .dot { width: 9px; height: 9px; border-radius: 2px; flex: none; background: var(--muted); }
+.dot.html { background: #e44d26; } .dot.css { background: #2965f1; } .dot.js { background: #e5b800; }
+.dot.php { background: #8892bf; } .dot.img { background: #2da44e; } .dot.folder { background: transparent; border: 1.5px solid var(--muted); }
+.row .acts { display: none; gap: 2px; }
+.row:hover .acts, .row:focus-within .acts { display: flex; }
+.acts button { border: 0; background: transparent; padding: 0 5px; font-size: 13px; color: var(--muted); height: 22px; }
+.acts button:hover { color: var(--text); background: var(--line); }
+.side-hint { padding: 8px 10px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }
+
+.editor-wrap { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; }
+#editor { flex: 1; min-height: 0; }
+#editor .CodeMirror { height: 100%; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+.empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); background: var(--bg); text-align: center; padding: 20px; }
+.empty[hidden] { display: none; }
+.lint { padding: 6px 12px; background: var(--err-bg); color: var(--err); font-size: 13px; cursor: pointer; border-top: 1px solid var(--line); }
+.lint[hidden] { display: none; }
+.cm-lint-line { background: var(--lint-line); }
+
+.splitter { width: 6px; flex: none; cursor: col-resize; background: var(--line); }
+.splitter:hover, .splitter.drag { background: var(--accent); }
+.preview { width: 45%; min-width: 220px; flex: none; display: flex; flex-direction: column; background: var(--panel); }
+.preview[hidden], .splitter[hidden] { display: none; }
+.preview-bar { display: flex; gap: 6px; padding: 6px; border-bottom: 1px solid var(--line); align-items: center; }
+.preview-bar .url { flex: 1; min-width: 0; font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted);
+                    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preview-bar button, .preview-bar .btn { padding: 2px 8px; }
+#frame { flex: 1; border: 0; width: 100%; background: #fff; }
+.layout.dragging iframe { pointer-events: none; }
+
+.CodeMirror .emmet-abbreviation { text-decoration: underline 1px dotted; text-underline-offset: 3px; }
+.CodeMirror .emmet-abbreviation-preview { padding: 4px 8px; background: var(--panel); color: var(--text); border: 1px solid var(--line);
+       border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.2); font-size: 12.5px; z-index: 10; max-width: 480px; }
+.CodeMirror .emmet-abbreviation-preview .CodeMirror { height: auto; background: transparent; }
+.CodeMirror .emmet-error { color: var(--err); }
+.CodeMirror .emmet-tag-pair, .CodeMirror .emmet-open-tag, .CodeMirror .emmet-close-tag { background: var(--mark); border-radius: 2px; }
+
+.CodeMirror-hints { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 3px; z-index: 30;
+       box-shadow: 0 6px 18px rgba(0,0,0,.25); font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 15em; }
+.CodeMirror-hint { color: var(--text); padding: 2px 8px; border-radius: 4px; }
+li.CodeMirror-hint-active { background: var(--accent); color: var(--accent-text); }
+
+@media (max-width: 760px) {
+  .bar { flex-wrap: wrap; }
+  .status { order: 10; width: 100%; max-width: none; }
+  .side { position: absolute; z-index: 20; top: 92px; bottom: 0; left: 0; box-shadow: 4px 0 16px rgba(0,0,0,.25); }
+  .preview { position: absolute; z-index: 15; top: 92px; bottom: 0; right: 0; width: 100% !important; }
+  .splitter { display: none !important; }
+  kbd { display: none; }
+}
+EDITOR_CSS_END;
+}
+
+function editor_js(): string
+{
+    return <<<'EDITOR_JS_END'
+"use strict";
+const CONFIG = window.PP_CONFIG;
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('pp.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('pp.' + k, JSON.stringify(v)); } catch {} },
+};
+
+// ---- server calls -------------------------------------------------------------------------
+async function api(op, body, query) {
+  let url = '?api=' + encodeURIComponent(op);
+  if (query) url += '&' + new URLSearchParams(query);
+  const opts = { headers: { 'X-Editor': '1' }, credentials: 'same-origin' };
+  if (body instanceof FormData) { opts.method = 'POST'; opts.body = body; }
+  else if (body) { opts.method = 'POST'; opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  let res;
+  try { res = await fetch(url, opts); }
+  catch { const e = new Error('Can\'t reach the server. Check the internet connection.'); e.status = 0; throw e; }
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!res.ok || !data || data.error) {
+    let msg = data && data.error;
+    if (!msg) msg = res.status === 413 ? 'Too big for the server (limit 50 MB)'
+                 : res.status === 401 ? 'You were logged out. Log in again in a new tab, then save here again.'
+                 : 'Server error ' + res.status;
+    const e = new Error(msg); e.status = res.status; throw e;
+  }
+  return data;
+}
+
+// ---- status line --------------------------------------------------------------------------
+let statusTimer = 0;
+function setStatus(text, kind = '', sticky = false) {
+  const s = $('status');
+  s.textContent = text; s.className = 'status ' + kind; s.title = text;
+  clearTimeout(statusTimer);
+  if (!sticky && kind !== 'err' && text) statusTimer = setTimeout(() => { s.textContent = ''; }, 6000);
+}
+const timeNow = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+// ---- file types ---------------------------------------------------------------------------
+const ext = (p) => { const m = /\.([^./]+)$/.exec(p); return m ? m[1].toLowerCase() : ''; };
+const isPage = (p) => ['html', 'htm', 'php'].includes(ext(p));
+function modeFor(p) {
+  switch (ext(p)) {
+    case 'html': case 'htm': return 'htmlmixed';
+    case 'php': case 'phtml': return 'application/x-httpd-php';
+    case 'css': return 'css';
+    case 'js': case 'mjs': return 'javascript';
+    case 'json': return { name: 'javascript', json: true };
+    case 'svg': case 'xml': return 'xml';
+    case 'md': return 'markdown';
+    default: return 'text/plain';
+  }
+}
+function dotClass(p, dir) {
+  if (dir) return 'folder';
+  const e = ext(p);
+  if (['html', 'htm'].includes(e)) return 'html';
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'avif'].includes(e)) return 'img';
+  return ['css', 'js', 'php'].includes(e) ? e : '';
+}
+
+// ---- editor -------------------------------------------------------------------------------
+const dark = matchMedia('(prefers-color-scheme: dark)');
+const cm = CodeMirror($('editor'), {
+  value: '', mode: 'text/plain', theme: dark.matches ? 'material-darker' : 'default',
+  lineNumbers: true, lineWrapping: true, indentUnit: 2, tabSize: 2, indentWithTabs: false,
+  styleActiveLine: true, matchBrackets: true, autoCloseBrackets: true, autoCloseTags: true,
+  readOnly: 'nocursor',
+  emmet: { mark: true, preview: true, markTagPairs: true, autoRenameTags: true },
+  extraKeys: {
+    'Tab': tabKey, 'Shift-Tab': 'indentLess',
+    'Esc': 'emmetResetAbbreviation', 'Enter': 'emmetInsertLineBreak',
+    'Ctrl-S': () => save(), 'Cmd-S': () => save(),
+    'Ctrl-/': 'toggleComment', 'Cmd-/': 'toggleComment',
+    'Ctrl-Space': (ed) => openHints(ed),
+  },
+});
+dark.addEventListener('change', (e) => cm.setOption('theme', e.matches ? 'material-darker' : 'default'));
+
+function softTab(ed) {
+  if (ed.somethingSelected()) return ed.execCommand('indentMore');
+  ed.replaceSelection(' '.repeat(ed.getOption('indentUnit')), 'end', '+input');
+}
+// Tab: expand an Emmet abbreviation if there is one, else indent. Emmet doesn't know PHP files,
+// so there it runs only in the HTML parts, not inside PHP code blocks.
+function tabKey(ed) {
+  if (ed.somethingSelected()) return ed.execCommand('indentMore');
+  if (cur && ext(cur.path) === 'php') {
+    if (ed.getModeAt(ed.getCursor()).name === 'xml') {
+      const gen = ed.changeGeneration();
+      try { ed.execCommand('emmetExpandAbbreviationAll'); } catch {}
+      if (!ed.isClean(gen)) return;
+    }
+    return softTab(ed);
+  }
+  let r;
+  try { r = ed.execCommand('emmetExpandAbbreviation'); } catch { r = CodeMirror.Pass; }
+  if (r === CodeMirror.Pass) softTab(ed);
+}
+
+// ---- autocomplete -------------------------------------------------------------------------
+// A list pops up while typing: HTML tags and attributes, CSS properties and values, JavaScript,
+// and in PHP the common functions plus the variables already used in the file.
+// Enter or Tab picks, Esc closes, Ctrl+Space opens it by hand. (Emmet still works: when no list
+// is open, Tab expands the abbreviation.)
+const PHP_WORDS = (
+  'echo print if else elseif endif foreach endforeach as for while do switch case break continue default ' +
+  'function return isset unset empty array list true false null include include_once require require_once ' +
+  'new class public private protected static const global try catch finally throw match fn and or ' +
+  'strlen str_replace str_contains str_starts_with str_ends_with strtoupper strtolower ucfirst ucwords ' +
+  'trim ltrim rtrim substr strpos explode implode sprintf printf number_format nl2br htmlspecialchars ' +
+  'strip_tags str_repeat str_pad strrev wordwrap count in_array array_push array_pop array_shift array_unshift ' +
+  'array_merge array_keys array_values array_key_exists array_search array_slice array_map array_filter ' +
+  'array_sum array_reverse array_unique range sort rsort asort arsort ksort krsort shuffle ' +
+  'is_numeric is_string is_array is_int intval floatval strval round floor ceil abs min max rand random_int ' +
+  'pow sqrt date time mktime strtotime var_dump print_r var_export json_encode json_decode ' +
+  'file_exists file_get_contents file_put_contents fopen fclose fgets fwrite file unlink mkdir is_file is_dir ' +
+  'scandir basename dirname header setcookie session_start session_destroy filter_var password_hash ' +
+  'password_verify md5 uniqid mysqli_connect mysqli_query mysqli_fetch_assoc mysqli_close ' +
+  '$_GET $_POST $_REQUEST $_SERVER $_SESSION $_COOKIE $_FILES').split(' ');
+
+function phpHint(ed) {
+  const c = ed.getCursor();
+  const m = /[$\w]+$/.exec(ed.getLine(c.line).slice(0, c.ch));
+  if (!m) return null;
+  const word = m[0], lw = word.toLowerCase();
+  const vars = ed.getValue().match(/\$[A-Za-z_]\w*/g) || [];
+  const seen = new Set(), list = [];
+  for (const w of [...vars, ...PHP_WORDS]) {
+    if (w !== word && !seen.has(w) && w.toLowerCase().startsWith(lw)) { seen.add(w); list.push(w); }
+  }
+  return list.length ? { list: list.slice(0, 50), from: CodeMirror.Pos(c.line, c.ch - word.length), to: c } : null;
+}
+
+function innerModeName(ed) { return ed.getModeAt(ed.getCursor()).name; }
+
+// The built-in lists are alphabetical, so "<di" offers the old <dir> before <div>. Put the
+// things a beginner actually uses first; the rest keep their order after them.
+const COMMON = ['class', 'id', 'href', 'src', 'alt', 'type', 'name', 'value', 'placeholder', 'width', 'height',
+  'div', 'p', 'a', 'img', 'span', 'h1', 'h2', 'h3', 'ul', 'ol', 'li', 'button', 'input', 'form',
+  'label', 'br', 'hr', 'strong', 'em', 'table', 'tr', 'td', 'th', 'section', 'header', 'footer', 'nav', 'main',
+  'link', 'meta', 'script', 'style', 'title', 'head', 'body', 'html', 'select', 'option', 'textarea', 'rel', 'target',
+  'color', 'background', 'background-color', 'margin', 'padding', 'border', 'font-size', 'font-family', 'font-weight',
+  'text-align', 'display', 'flex', 'grid', 'none', 'block', 'center', 'bold', 'auto',
+  'red', 'blue', 'green', 'black', 'white', 'yellow', 'orange', 'purple', 'pink', 'gray', 'grey', 'brown'];
+const commonRank = new Map(COMMON.map((w, i) => [w, i]));
+function rankCommon(result) {
+  if (!result || !Array.isArray(result.list)) return result;
+  const rank = (item) => {
+    const word = (typeof item === 'string' ? item : item.text).replace(/^<\/?/, '').replace(/[=">]+$/, '');
+    return commonRank.has(word) ? commonRank.get(word) : COMMON.length;
+  };
+  result.list = result.list.map((item, i) => [item, i])
+    .sort((x, y) => (rank(x[0]) - rank(y[0])) || (x[1] - y[1])).map(([item]) => item);
+  return result;
+}
+
+function smartHint(ed, opts) {
+  if (!cur || ext(cur.path) === 'json') return null;
+  switch (innerModeName(ed)) {
+    case 'xml': return rankCommon(CodeMirror.hint.html(ed, opts));
+    case 'css': return rankCommon(CodeMirror.hint.css(ed, opts));
+    case 'javascript': return CodeMirror.hint.javascript(ed, opts);
+    case 'clike': case 'php': return phpHint(ed);
+    default: return null;
+  }
+}
+
+function openHints(ed) {
+  ed.showHint({ hint: smartHint, completeSingle: false });
+}
+
+cm.on('inputRead', (ed, change) => {
+  if (ed.state.completionActive || change.origin !== '+input') return;
+  const typed = change.text.join('\n');
+  if (typed.length !== 1) return;                      // a key press, not a paste
+  const inner = innerModeName(ed);
+  const tok = ed.getTokenAt(ed.getCursor());
+  if (inner !== 'xml' && tok.type && /\b(comment|string)\b/.test(tok.type)) return;
+  // In HTML, only inside a tag (<div cl...) or right after "<"; in plain text it would pop up on every word.
+  if (inner === 'xml' && typed !== '<' && !/\btag\b/.test(tok.type || '')
+      && !CodeMirror.innerMode(ed.getMode(), tok.state).state.tagName) return;
+  const triggers = inner === 'xml' ? /[\w<\/ -]/ : inner === 'css' ? /[\w :-]/ : /[\w$.]/;
+  if (triggers.test(typed)) openHints(ed);
+});
+
+let cur = null;          // { path, hash, cleanGen }
+let saving = false;
+let lintMark = null;
+
+const isDirty = () => !!cur && !cm.isClean(cur.cleanGen);
+function updateDirty() {
+  const d = isDirty();
+  $('dirty').hidden = !d;
+  $('saveBtn').disabled = !cur;
+  document.title = (d ? '● ' : '') + (cur ? cur.path.split('/').pop() + ' · ' : '') + 'Editor';
+}
+cm.on('change', updateDirty);
+
+function clearLint() {
+  if (lintMark !== null) { cm.removeLineClass(lintMark, 'background', 'cm-lint-line'); lintMark = null; }
+  $('lintBar').hidden = true;
+}
+function showLint(lint) {
+  clearLint();
+  if (!lint) return;
+  const line = Math.max(0, Math.min(cm.lineCount() - 1, lint.line - 1));
+  lintMark = cm.addLineClass(line, 'background', 'cm-lint-line');
+  const bar = $('lintBar');
+  bar.textContent = 'PHP error on line ' + lint.line + ': ' + lint.message + '  (click to jump there)';
+  bar.onclick = () => { cm.focus(); cm.setCursor({ line, ch: 0 }); cm.scrollIntoView({ line, ch: 0 }, 80); };
+  bar.hidden = false;
+}
+
+async function openFile(path, { quiet = false } = {}) {
+  if (cur && cur.path === path) {   // already open: just bring the preview back to it
+    if (isPage(path) && !$('preview').hidden && previewPath !== path) previewGo(path);
+    return;
+  }
+  if (isDirty() && !confirm('"' + cur.path + '" has changes that are not saved.\n\nOK = throw the changes away\nCancel = stay here')) return;
+  let r;
+  try { r = await api('read', null, { path }); }
+  catch (e) { if (!quiet) setStatus(e.message, 'err'); return; }
+  if (r.binary) {
+    previewGo(r.path); showPreview(true);
+    setStatus(r.path + ' is not a text file, so it is shown in the preview', 'warn');
+    return;
+  }
+  clearLint();
+  cur = { path: r.path, hash: r.hash };
+  cm.setOption('readOnly', false);
+  cm.swapDoc(CodeMirror.Doc(r.content, modeFor(r.path)));
+  cur.cleanGen = cm.changeGeneration(true);
+  $('empty').hidden = true;
+  $('filePath').textContent = '/' + r.path; $('filePath').classList.add('open');
+  store.set('last', r.path);
+  cwd = parentOf(r.path);
+  renderTree(); updateDirty();
+  if (isPage(r.path) && !$('preview').hidden) previewGo(r.path);
+  else if (isPage(r.path)) previewPath = r.path;
+  cm.focus();
+}
+
+function closeFile() {
+  cur = null; clearLint();
+  cm.swapDoc(CodeMirror.Doc('', 'text/plain')); cm.setOption('readOnly', 'nocursor');
+  $('empty').hidden = false;
+  $('filePath').textContent = 'no file open'; $('filePath').classList.remove('open');
+  updateDirty();
+}
+
+async function save(force = false) {
+  if (!cur || saving) return;
+  const gen = cm.changeGeneration();
+  const content = cm.getValue();
+  const file = cur;
+  saving = true; setStatus('Saving…', '', true);
+  let r, conflict = false;
+  try {
+    r = await api('save', { path: file.path, content, base: file.hash, force });
+  } catch (e) {
+    if (e.status === 409 && !force) conflict = true;
+    else setStatus('Not saved: ' + e.message, 'err');
+  } finally { saving = false; }
+  if (conflict) {
+    setStatus('');
+    if (confirm('"' + file.path + '" was changed somewhere else (another program or another tab) after you opened it.\n\nOK = overwrite it with what you have here\nCancel = don\'t save now')) return save(true);
+    setStatus('Not saved. Copy your changes somewhere, then reopen the file to see the other version.', 'warn', true);
+    return;
+  }
+  if (!r || cur !== file) return;
+  file.hash = r.hash; file.cleanGen = gen;
+  updateDirty(); showLint(r.lint);
+  if (r.lint) setStatus('Saved, but the PHP has an error (see below)', 'warn', true);
+  else setStatus('Saved ' + timeNow(), 'ok');
+  refreshPreviewAfterSave(file.path);
+}
+
+// ---- file tree ----------------------------------------------------------------------------
+let treeData = [];
+let cwd = '';
+const open = new Set(store.get('open', []));
+const parentOf = (p) => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+const joinPath = (dir, name) => dir ? dir + '/' + name : name;
+const exists = (path) => {
+  const walk = (items) => items.some((it) => it.path === path || (it.dir && walk(it.children)));
+  return walk(treeData);
+};
+
+async function loadTree() {
+  try { treeData = (await api('tree')).tree; }
+  catch (e) { setStatus(e.message, 'err'); }
+  renderTree();
+}
+
+function renderTree() {
+  const box = $('tree');
+  const scroll = box.scrollTop;
+  box.textContent = '';
+  const addRows = (items, depth) => {
+    for (const it of items) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.setAttribute('role', 'treeitem');
+      row.style.paddingLeft = (8 + depth * 14) + 'px';
+      if (cur && it.path === cur.path) row.classList.add('active');
+      if (it.dir && it.path === cwd) row.classList.add('cwd');
+      const twist = document.createElement('span'); twist.className = 'twist';
+      twist.textContent = it.dir ? (open.has(it.path) ? '▾' : '▸') : '';
+      const dot = document.createElement('span'); dot.className = 'dot ' + dotClass(it.name, it.dir);
+      const name = document.createElement('span'); name.className = 'name'; name.textContent = it.name;
+      name.title = '/' + it.path;
+      const acts = document.createElement('span'); acts.className = 'acts';
+      const ren = document.createElement('button'); ren.textContent = '✎'; ren.title = 'Rename or move';
+      ren.onclick = (e) => { e.stopPropagation(); renameItem(it); };
+      const del = document.createElement('button'); del.textContent = '✕'; del.title = 'Delete';
+      del.onclick = (e) => { e.stopPropagation(); deleteItem(it); };
+      acts.append(ren, del);
+      row.append(twist, dot, name, acts);
+      row.onclick = () => {
+        if (it.dir) {
+          if (open.has(it.path) && cwd === it.path) open.delete(it.path); else open.add(it.path);
+          cwd = it.path; store.set('open', [...open]); renderTree();
+        } else openFile(it.path);
+      };
+      box.append(row);
+      if (it.dir && open.has(it.path)) addRows(it.children, depth + 1);
+    }
+  };
+  const top = document.createElement('div');
+  top.className = 'row' + (cwd === '' ? ' cwd' : '');
+  top.style.paddingLeft = '8px';
+  top.innerHTML = '<span class="twist">▾</span><span class="dot folder"></span><span class="name">/ (website)</span>';
+  top.onclick = () => { cwd = ''; renderTree(); };
+  box.append(top);
+  addRows(treeData, 1);
+  box.scrollTop = scroll;
+  $('where').textContent = 'New files go in: /' + cwd;
+}
+
+async function newItem(type) {
+  const what = type === 'dir' ? 'folder' : 'file';
+  const name = prompt('Name of the new ' + what + ' in /' + cwd + (type === 'dir' ? '' : '\n(for example: about.html, style.css, test.php)'), '');
+  if (!name || !name.trim()) return;
+  try {
+    const r = await api('create', { path: joinPath(cwd, name.trim()), type });
+    if (type === 'dir') { open.add(r.path); cwd = r.path; store.set('open', [...open]); }
+    await loadTree();
+    if (type !== 'dir') await openFile(r.path);
+    setStatus('Created /' + r.path, 'ok');
+  } catch (e) { setStatus(e.message, 'err'); }
+}
+
+async function renameItem(it) {
+  const to = prompt('New name for /' + it.path + '\n(you can also move it: type a path like images/' + it.name + ')', it.path);
+  if (!to || to.trim() === it.path) return;
+  if (cur && (cur.path === it.path || cur.path.startsWith(it.path + '/')) && isDirty()) {
+    alert('Save the open file first.'); return;
+  }
+  try {
+    const r = await api('rename', { from: it.path, to: to.trim() });
+    if (cur && cur.path === it.path) { cur.path = r.path; $('filePath').textContent = '/' + r.path; store.set('last', r.path); }
+    else if (cur && cur.path.startsWith(it.path + '/')) { cur.path = r.path + cur.path.slice(it.path.length); $('filePath').textContent = '/' + cur.path; }
+    if (it.dir && open.has(it.path)) { open.delete(it.path); open.add(r.path); store.set('open', [...open]); }
+    if (cwd === it.path || cwd.startsWith(it.path + '/')) cwd = r.path + cwd.slice(it.path.length);
+    await loadTree(); updateDirty();
+    setStatus('Renamed to /' + r.path, 'ok');
+  } catch (e) { setStatus(e.message, 'err'); }
+}
+
+async function deleteItem(it) {
+  const count = (items) => items.reduce((n, x) => n + 1 + (x.dir ? count(x.children) : 0), 0);
+  const msg = it.dir
+    ? 'Delete the folder /' + it.path + ' and everything in it (' + count(it.children) + ' items)?\n\nThis can\'t be undone.'
+    : 'Delete /' + it.path + '?\n\nThis can\'t be undone.';
+  if (!confirm(msg)) return;
+  try {
+    await api('delete', { path: it.path });
+    if (cur && (cur.path === it.path || cur.path.startsWith(it.path + '/'))) closeFile();
+    if (cwd === it.path || cwd.startsWith(it.path + '/')) cwd = parentOf(it.path);
+    await loadTree();
+    setStatus('Deleted /' + it.path, 'ok');
+  } catch (e) { setStatus(e.message, 'err'); }
+}
+
+async function uploadFiles(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  const clash = files.filter((f) => exists(joinPath(cwd, f.name))).map((f) => f.name);
+  let overwrite = false;
+  if (clash.length) {
+    overwrite = confirm('These already exist in /' + cwd + ':\n' + clash.join('\n') + '\n\nOK = replace them\nCancel = skip them');
+  }
+  const big = files.find((f) => f.size > 50 * 1024 * 1024);
+  if (big) { setStatus(big.name + ' is over 50 MB, too big', 'err'); return; }
+  const fd = new FormData();
+  fd.append('dir', cwd);
+  fd.append('overwrite', overwrite ? '1' : '0');
+  files.forEach((f) => { if (overwrite || !clash.includes(f.name)) fd.append('files[]', f, f.name); });
+  if (!fd.has('files[]')) return;
+  setStatus('Uploading…', '', true);
+  try {
+    const r = await api('upload', fd);
+    await loadTree();
+    if (r.errors.length) setStatus('Uploaded ' + r.uploaded.length + '. Problems: ' + r.errors.join('; '), 'err');
+    else setStatus('Uploaded ' + r.uploaded.length + ' file(s) to /' + cwd, 'ok');
+  } catch (e) { setStatus('Upload failed: ' + e.message, 'err'); }
+}
+
+// ---- preview ------------------------------------------------------------------------------
+let previewPath = null;
+const siteUrl = (p) => CONFIG.site + '/' + (p || '').split('/').map(encodeURIComponent).join('/');
+function showPreview(on) {
+  $('preview').hidden = !on; $('splitter').hidden = !on;
+  $('previewBtn').setAttribute('aria-pressed', String(on));
+  if (on) {
+    const w = store.get('previewWidth', 0);
+    if (w) $('preview').style.width = w + 'px';
+    if (!$('frame').getAttribute('src')) previewGo(previewPath || (cur && isPage(cur.path) ? cur.path : ''));
+  }
+  setTimeout(() => cm.refresh(), 0);
+}
+function previewGo(path) {
+  previewPath = path;
+  const url = siteUrl(path);
+  $('frame').src = url;
+  $('previewUrl').textContent = url.replace(/^https?:\/\//, ''); $('previewUrl').title = url;
+  $('popBtn').href = url;
+}
+function reloadPreview() {
+  const f = $('frame');
+  const url = f.getAttribute('src');
+  if (!url) return;
+  // The site lives on another address, so the browser only lets us send the frame to a URL
+  // (location.replace), not call reload(). The site sends no-cache, so this fetches it fresh.
+  try { f.contentWindow.location.replace(url); }
+  catch { f.src = 'about:blank'; setTimeout(() => { f.src = url; }, 0); }
+}
+function refreshPreviewAfterSave(path) {
+  if ($('preview').hidden) { if (isPage(path)) previewPath = path; return; }
+  if (isPage(path) && path !== previewPath) previewGo(path);
+  else reloadPreview();
+}
+$('frame').addEventListener('load', () => {
+  try {   // keep the address line in step when links are clicked inside the preview
+    const href = $('frame').contentWindow.location.href;
+    if (href && href !== 'about:blank') { $('previewUrl').textContent = href.replace(/^https?:\/\//, ''); $('popBtn').href = href; }
+  } catch {}
+});
+
+// drag the bar between code and preview
+(() => {
+  const sp = $('splitter'), pv = $('preview'), lay = $('layout');
+  let startX = 0, startW = 0;
+  const move = (e) => {
+    const w = Math.max(220, Math.min(lay.clientWidth - 320, startW + (startX - e.clientX)));
+    pv.style.width = w + 'px';
+  };
+  const up = () => {
+    sp.classList.remove('drag'); lay.classList.remove('dragging');
+    removeEventListener('pointermove', move); removeEventListener('pointerup', up);
+    store.set('previewWidth', pv.getBoundingClientRect().width); cm.refresh();
+  };
+  sp.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); startX = e.clientX; startW = pv.getBoundingClientRect().width;
+    sp.classList.add('drag'); lay.classList.add('dragging');
+    addEventListener('pointermove', move); addEventListener('pointerup', up);
+  });
+})();
+
+// ---- wiring -------------------------------------------------------------------------------
+$('siteLink').href = CONFIG.site + '/';
+$('saveBtn').onclick = () => save();
+$('previewBtn').onclick = () => showPreview($('preview').hidden);
+$('reloadBtn').onclick = reloadPreview;
+$('sideBtn').onclick = () => {
+  const hide = !$('side').classList.toggle('hidden');
+  $('sideBtn').setAttribute('aria-pressed', String(hide));
+  setTimeout(() => cm.refresh(), 0);
+};
+$('newFileBtn').onclick = () => newItem('file');
+$('newDirBtn').onclick = () => newItem('dir');
+$('refreshBtn').onclick = loadTree;
+$('uploadBtn').onclick = () => $('uploadInput').click();
+$('uploadInput').onchange = (e) => { uploadFiles(e.target.files); e.target.value = ''; };
+const treeBox = $('tree');
+treeBox.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); treeBox.classList.add('drop'); } });
+treeBox.addEventListener('dragleave', () => treeBox.classList.remove('drop'));
+treeBox.addEventListener('drop', (e) => { e.preventDefault(); treeBox.classList.remove('drop'); uploadFiles(e.dataTransfer.files); });
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
+});
+addEventListener('beforeunload', (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ''; } });
+if (matchMedia('(max-width: 760px)').matches) { $('side').classList.add('hidden'); $('sideBtn').setAttribute('aria-pressed', 'false'); }
+
+(async () => {
+  await loadTree();
+  const last = store.get('last', null);
+  const first = (last && exists(last)) ? last : ['index.html', 'index.php', 'index.htm'].find(exists);
+  if (first) {
+    if (first.includes('/')) { let p = parentOf(first); while (p) { open.add(p); p = parentOf(p); } }
+    await openFile(first, { quiet: true });
+  }
+})();
+EDITOR_JS_END;
+}

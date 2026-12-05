@@ -1,0 +1,7 @@
+# editors and systems
+*.swp
+*~
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
