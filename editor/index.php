@@ -58,6 +58,9 @@ if (!getenv('PAGEPOTTER_STATE') && is_string($CONFIG['state'] ?? null)) {
 }
 // The site's error logs, shown in the editor's Errors drawer: {"php": "/var/log/...", ...}
 $LOGS = array_filter(is_array($CONFIG['logs'] ?? null) ? $CONFIG['logs'] : [], 'is_string');
+// What the site uses besides files: a private/ folder for its data, a Python app, packages from a list.
+$FEATURES = ['private' => !empty($CONFIG['private']), 'python' => !empty($CONFIG['python']),
+             'packages' => !empty($CONFIG['packages'])];
 
 // --- branding -----------------------------------------------------------------------------
 // The pagepotter name and a small clay pot, on the login page and in the editor's top bar,
@@ -886,6 +889,63 @@ function read_logs(): never
     out(['entries' => $entries]);
 }
 
+// --- looking inside a SQLite database -----------------------------------------------------
+// Opened read-only: the editor shows tables and runs SELECTs, the site's own code changes it.
+function db_view(string $rel, string $sql): never
+{
+    $p = existing($rel);
+    if (!is_file($p)) {
+        throw new ApiError(400, 'That is a folder, not a file');
+    }
+    if (!class_exists('SQLite3')) {
+        throw new ApiError(501, "Looking inside a database needs PHP's SQLite extension. On the server: "
+            . 'sudo pagepotter setup, and say yes to the PHP extensions.');
+    }
+    try {
+        $db = new SQLite3($p, SQLITE3_OPEN_READONLY);
+        $db->enableExceptions(true);
+        $db->busyTimeout(2000);
+        $tables = [];
+        $res = $db->query("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') "
+            . "AND name NOT LIKE 'sqlite_%' ORDER BY name");
+        while ($row = $res->fetchArray(SQLITE3_ASSOC)) {
+            $count = $row['type'] === 'table'
+                ? (int)$db->querySingle('SELECT COUNT(*) FROM "' . str_replace('"', '""', $row['name']) . '"') : null;
+            $tables[] = ['name' => $row['name'], 'rows' => $count];
+        }
+        $result = ['path' => rel_of($p), 'tables' => $tables];
+        if (trim($sql) !== '') {
+            $stmt = $db->prepare($sql);
+            if (!$stmt->readOnly()) {
+                throw new ApiError(400, "Only reading here (SELECT ...): the editor never changes the database. "
+                    . "The site's code can.");
+            }
+            $res = $stmt->execute();
+            $columns = [];
+            for ($i = 0; $i < $res->numColumns(); $i++) {
+                $columns[] = $res->columnName($i);
+            }
+            $rows = [];
+            $more = false;
+            while ($row = $res->fetchArray(SQLITE3_NUM)) {   // (reading past the end would start over)
+                if (count($rows) === 500) {
+                    $more = true;
+                    break;
+                }
+                $rows[] = array_map(fn($v) => !is_string($v) ? $v
+                    : (!preg_match('//u', $v) ? '(' . strlen($v) . ' bytes)' : (strlen($v) > 500 ? substr($v, 0, 500) . '…' : $v)),
+                    $row);
+            }
+            $result += ['columns' => $columns, 'rows' => $rows, 'more' => $more];
+        }
+        out($result);
+    } catch (ApiError $e) {
+        throw $e;
+    } catch (Exception $e) {
+        throw new ApiError(400, 'SQLite: ' . $e->getMessage());
+    }
+}
+
 // --- the whole site as a .zip -------------------------------------------------------------
 // Written straight to the browser, so a big site needs no temporary space on the server.
 const STORED_EXT = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'mp3', 'ogg', 'm4a', 'mp4', 'webm', 'mov', 'mkv',
@@ -1009,6 +1069,7 @@ function api(string $op): never
             'version'  => get_version((string)($_GET['path'] ?? ''), (string)($_GET['id'] ?? '')),
             'settings' => save_settings($in),
             'log'      => read_logs(),
+            'db'       => db_view((string)($_GET['path'] ?? ''), (string)($_GET['sql'] ?? '')),
             default    => fail(404, 'Unknown action'),
         };
     } catch (ApiError $e) {
@@ -1060,7 +1121,7 @@ function asset_version(string $kind): string
 
 header('Content-Type: text/html; charset=utf-8');
 $config = json_encode(['site' => $SITE, 'user' => $user, 'version' => $VERSION, 'settings' => load_settings(),
-                       'logs' => (bool)$LOGS],
+                       'logs' => (bool)$LOGS] + $FEATURES,
                       JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
 $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
 $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a long cache
@@ -1112,11 +1173,17 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
     <div class="code-area">
       <div id="editor"></div>
       <div id="empty" class="empty">Pick a file on the left, or make a new one with “+ File”.</div>
+      <div id="dbView" class="db-view" hidden>
+        <div class="db-head"><strong id="dbTitle"></strong><span class="muted">only looking: the editor never changes the database, the site's code does</span></div>
+        <div class="db-tables" id="dbTables"></div>
+        <form class="db-query" id="dbForm"><input id="dbSql" spellcheck="false" autocomplete="off" placeholder="SELECT * FROM ..." aria-label="SQL query"><button type="submit">Run</button></form>
+        <div class="db-result" id="dbResult"></div>
+      </div>
     </div>
     <div id="lintBar" class="lint" hidden></div>
     <div id="drawer" class="drawer" hidden>
       <div class="drawer-head">
-        <strong>Errors from the site</strong><span class="muted">newest first</span>
+        <strong>Errors and messages from the site</strong><span class="muted">newest first</span>
         <span class="grow"></span>
         <button id="logReload" title="Look for new errors">↻</button>
         <button id="logClear" title="Hide the errors listed now">Clear</button>
@@ -1280,6 +1347,22 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .lint[hidden] { display: none; }
 .lint .hint, .entry .hint { display: block; color: var(--text); margin-top: 3px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 .cm-lint-line { background: var(--lint-line); }
+.db-view { position: absolute; inset: 0; overflow: auto; padding: 12px 14px; background: var(--panel); display: flex; flex-direction: column; gap: 10px; }
+.db-view[hidden] { display: none; }
+.db-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; }
+.db-head strong { font-size: 15px; }
+.db-tables { display: flex; flex-wrap: wrap; gap: 6px; font-size: 13px; color: var(--muted); }
+.db-tables button { font-size: 13px; padding: 2px 10px; }
+.db-query { display: flex; gap: 6px; }
+.db-query input { flex: 1; min-width: 0; font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: inherit;
+                  background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+.db-result { font-size: 13px; }
+.db-result.err { color: var(--err); }
+.db-result table { border-collapse: collapse; font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.db-result th, .db-result td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; vertical-align: top;
+                               max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-result th { background: var(--hover); position: sticky; top: 0; }
+.db-result td.null { color: var(--muted); font-style: italic; }
 /* typing help "Colours" off: the code in one colour */
 .pp-plain span[class^="cm-"], .pp-plain span[class*=" cm-"] { color: inherit !important; font-weight: inherit !important; font-style: inherit !important; }
 
@@ -1659,7 +1742,13 @@ const HINTS = [
   [/Undefined constant "?(\w+)"?/, (m) => m[1] + ' has no $ and no quotes, so PHP takes it for a constant. Text needs quotes; a variable needs a $.'],
   [/[Ff]ailed to open stream: No such file or directory/, 'The file isn\'t where the code looks for it. Paths count from the page that was opened; __DIR__ . \'/file.php\' always works.'],
   [/^open\(\) .*Permission denied/, 'The web server may not read this file. Files copied in some other way than the editor (SFTP, say) can have the wrong permissions: chmod 644 for files, 755 for folders.'],
-  [/Permission denied/, 'The site\'s PHP may read the site\'s files, but not change them.'],
+  [/Permission denied/, 'The site\'s code may read the site\'s files, but only change the ones in private/.'],
+  [/readonly database|unable to open database file/, 'The site\'s code can only write in private/, so keep the database there: for example __DIR__ . \'/private/site.db\' in PHP.'],
+  [/ModuleNotFoundError: No module named '([\w.]+)'/, (m) => 'Python can\'t find ' + m[1] + '. If it\'s a package, add its name to requirements.txt and save: it gets installed a few seconds later.'],
+  [/IndentationError|TabError/, 'Python goes by the spaces at the start of lines: the lines of one block must start with the same number of them.'],
+  [/NameError: name '(\w+)' is not defined/, (m) => m[1] + ' is used before it exists. Check the spelling, or make it (or import it) first.'],
+  [/TemplateNotFound/, 'Flask looks for templates in the templates/ folder next to app.py.'],
+  [/SyntaxError/, 'Python couldn\'t read this line: often a missing : at the end of an if, for or def line, or a bracket or quote that isn\'t closed.'],
   [/headers already sent/, 'header(), setcookie() and session_start() must come before anything is sent to the page, even a space or an empty line before <?php.'],
   [/Allowed memory size of \d+ bytes exhausted/, 'The script used too much memory, usually a loop that never stops or a huge array.'],
   [/Maximum execution time of \d+ seconds? exceeded/, 'The script ran too long, usually a loop that never stops.'],
@@ -1684,6 +1773,7 @@ async function openFile(path, { quiet = false } = {}) {
   let r;
   try { r = await api('read', null, { path }); }
   catch (e) { if (!quiet) setStatus(e.message, 'err'); return; }
+  if (r.binary && isDb(r.path)) return openDb(r.path);
   if (r.binary) {
     previewGo(r.path); showPreview(true);
     if (r.width) setStatus(r.path.split('/').pop() + ': ' + r.width + ' × ' + r.height + ' pixels, ' + niceSize(r.size), 'ok');
@@ -1691,6 +1781,7 @@ async function openFile(path, { quiet = false } = {}) {
     return;
   }
   closePops();
+  closeDb();
   clearLint();
   cur = { path: r.path, hash: r.hash };
   cm.setOption('readOnly', false);
@@ -1738,7 +1829,16 @@ async function save(force = false) {
   updateDirty(); showLint(r.lint);
   if (r.lint) setStatus('Saved, but the PHP has an error (see below)', 'warn', true);
   else setStatus('Saved ' + timeNow(), 'ok');
-  refreshPreviewAfterSave(file.path);
+  if (CONFIG.packages && ['composer.json', 'requirements.txt'].includes(file.path)) {
+    // The server installs them in a few seconds; what the install says shows under Errors.
+    setStatus('Saved. The packages are being installed; the result shows under Errors.', 'ok', true);
+    for (const s of [4, 10, 20, 40, 80, 160]) setTimeout(loadLog, s * 1000);
+  }
+  if (CONFIG.python && ext(file.path) === 'py') {
+    // The Python app starts again with the new code; give it a moment before reloading the page.
+    setStatus('Saved ' + timeNow() + '. The Python app is starting again…', 'ok');
+    setTimeout(() => refreshPreviewAfterSave(file.path), 1500);
+  } else refreshPreviewAfterSave(file.path);
 }
 
 // ---- file tree ----------------------------------------------------------------------------
@@ -1768,13 +1868,17 @@ function renderTree() {
       row.className = 'row';
       row.setAttribute('role', 'treeitem');
       row.style.paddingLeft = (8 + depth * 14) + 'px';
-      if (cur && it.path === cur.path) row.classList.add('active');
+      if ((cur && it.path === cur.path) || it.path === dbPath) row.classList.add('active');
       if (it.dir && it.path === cwd) row.classList.add('cwd');
       const twist = document.createElement('span'); twist.className = 'twist';
       twist.textContent = it.dir ? (open.has(it.path) ? '▾' : '▸') : '';
       const dot = document.createElement('span'); dot.className = 'dot ' + dotClass(it.name, it.dir);
       const name = document.createElement('span'); name.className = 'name'; name.textContent = it.name;
       name.title = '/' + it.path;
+      if (it.dir && it.path === 'private' && CONFIG.private) {
+        name.textContent = 'private 🔒';
+        name.title = 'Visitors can\'t open this folder. The site\'s code can write here: keep its data (a SQLite database, say) in it.';
+      }
       const acts = document.createElement('span'); acts.className = 'acts';
       if (!it.dir) {
         const cp = document.createElement('button'); cp.textContent = '⧉'; cp.title = 'Copy its path, for a link or a src';
@@ -1854,6 +1958,7 @@ async function deleteItem(it) {
   try {
     await api('delete', { path: it.path });
     if (cur && (cur.path === it.path || cur.path.startsWith(it.path + '/'))) closeFile();
+    if (dbPath && (dbPath === it.path || dbPath.startsWith(it.path + '/'))) { closeDb(); closeFile(); }
     if (cwd === it.path || cwd.startsWith(it.path + '/')) cwd = parentOf(it.path);
     await loadTree();
     setStatus('Deleted /' + it.path, 'ok');
@@ -1964,6 +2069,52 @@ async function loadVersion(file, v) {
   cm.replaceRange(r.content, CodeMirror.Pos(cm.firstLine(), 0), CodeMirror.Pos(cm.lastLine()), 'restore');
   cm.focus();
   setStatus('Loaded the version from ' + niceTime(v.time) + '. Save to keep it, or press Ctrl+Z to go back.', 'warn', true);
+}
+
+// ---- databases ----------------------------------------------------------------------------
+// A SQLite file opens as its tables and a box for SELECTs. The editor only reads it; the
+// site's code is what changes it.
+const isDb = (p) => ['db', 'sqlite', 'sqlite3'].includes(ext(p));
+let dbPath = null;
+function closeDb() { dbPath = null; $('dbView').hidden = true; }
+async function openDb(path) {
+  closeFile();
+  dbPath = path;
+  $('dbView').hidden = false; $('empty').hidden = true;
+  $('filePath').textContent = '/' + path; $('filePath').classList.add('open');
+  $('dbTitle').textContent = path.split('/').pop();
+  $('dbSql').value = ''; $('dbResult').textContent = '';
+  renderTree();
+  await runDb('');
+}
+async function runDb(sql) {
+  const path = dbPath, res = $('dbResult');
+  let r;
+  try { r = await api('db', null, { path, sql }); }
+  catch (e) { if (dbPath === path) { res.className = 'db-result err'; res.textContent = e.message; } return; }
+  if (dbPath !== path) return;
+  const box = $('dbTables');
+  box.textContent = r.tables.length ? '' : 'No tables yet: the site\'s code makes them (CREATE TABLE ...).';
+  for (const t of r.tables) {
+    const b = document.createElement('button');
+    b.textContent = t.name + (t.rows === null ? '' : ' (' + t.rows + ')');
+    b.title = 'Show what is in ' + t.name;
+    b.onclick = () => { $('dbSql').value = 'SELECT * FROM "' + t.name.replace(/"/g, '""') + '" LIMIT 100'; runDb($('dbSql').value); };
+    box.append(b);
+  }
+  res.className = 'db-result'; res.textContent = '';
+  if (!r.columns) return;
+  const table = document.createElement('table');
+  const head = table.createTHead().insertRow();
+  for (const c of r.columns) { const th = document.createElement('th'); th.textContent = c; head.append(th); }
+  const body = table.createTBody();
+  for (const row of r.rows) {
+    const tr = body.insertRow();
+    for (const v of row) { const td = tr.insertCell(); td.textContent = v === null ? 'NULL' : String(v); if (v === null) td.className = 'null'; td.title = td.textContent; }
+  }
+  const note = document.createElement('p'); note.className = 'muted';
+  note.textContent = r.rows.length + (r.rows.length === 1 ? ' row' : ' rows') + (r.more ? ' (only the first 500 are shown)' : '');
+  res.append(table, note);
 }
 
 // ---- errors drawer ------------------------------------------------------------------------
@@ -2118,6 +2269,7 @@ document.querySelectorAll('#helpPanel [data-h]').forEach((el) => {
   el.onchange = () => setHelpers({ ...helpers, preset: 'custom', [el.dataset.h]: el.type === 'checkbox' ? el.checked : el.value });
 });
 $('historyBtn').onclick = showHistory;
+$('dbForm').onsubmit = (e) => { e.preventDefault(); runDb($('dbSql').value); };
 $('errBtn').hidden = !CONFIG.logs;
 $('errBtn').onclick = toggleDrawer;
 $('logClose').onclick = toggleDrawer;

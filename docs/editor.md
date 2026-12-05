@@ -5,7 +5,7 @@ Open the editor's address (for example `https://edit.example.com`) and log in. A
 ## The screen
 
 - **Top bar:** the pagepotter name (it opens the project page in a new tab), **Files** to show or hide the file list, the site's address and the open file, then **History**, **Save**, **Preview**, **Site ↗** and **Log out**.
-- **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to copy its path (⧉), rename (✎) or delete (✕) it. Renaming to a path like `images/cat.png` moves it. **⤓ .zip** downloads the whole site.
+- **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to copy its path (⧉), rename (✎) or delete (✕) it. Renaming to a path like `images/cat.png` moves it. **⤓ .zip** downloads the whole site. The folder **private 🔒** is for the site's data (see below).
 - **Middle: the code.** Under it, **Errors** lists what went wrong on the site, and **Typing help** sets how much the editor does for you.
 - **Right: the preview** (closed at first; open it with **Preview**). It shows the page on the real site and reloads every time you save. Drag the bar between code and preview to resize it. **Phone**, **Tablet** and **Laptop** show the page at that width (made smaller when the pane is narrower); **Fit** fills the pane. **Site ↗** opens the site in a new tab.
 
@@ -87,9 +87,25 @@ Renaming a file takes its history along. Deleting one keeps its history: make a 
 
 ## Errors
 
-When the site's PHP or the web server runs into a problem, it shows up under **Errors**, newest first. After the preview reloads, the button shows how many are new. This is where to look when a page stays blank or says "500 Internal Server Error".
+When the site's PHP, Python or the web server runs into a problem, it shows up under **Errors**, newest first, along with what package installs and `print()` say. After the preview reloads, the button shows how many are new. This is where to look when a page stays blank or says "500 Internal Server Error".
 
 Each error says when it happened and, for the common ones, what it usually means in plain English. Click one that names a file and line to jump there. **Clear** hides the ones listed now.
+
+## The private folder and databases
+
+When the site runs PHP or Python, it has a folder called **private 🔒**. Visitors can't open it, and it's the only place the site's code may write files: keep a SQLite database there, or the messages a guestbook form saves.
+
+Click a SQLite database (a `.db`, `.sqlite` or `.sqlite3` file) to look inside: its tables, how many rows each has, and a box for `SELECT` queries. The editor only looks; the site's code is what changes the database.
+
+If the site has MariaDB, `private/database.txt` holds its login.
+
+## Python
+
+If the site runs Python, `app.py` is a Flask app, and every address that isn't a file goes to it. Saving a `.py` file starts the app again, and the preview reloads a moment later. Mistakes show on the page and under Errors, with only the lines from the site's own files; so does what `print()` prints.
+
+## Packages
+
+If packages are on, list what the site needs and save: `composer.json` for PHP (then `require __DIR__ . '/vendor/autoload.php';` in the code), `requirements.txt` for Python. The server installs them a few seconds later, and what the install says shows under Errors.
 
 ## Paths and pictures
 

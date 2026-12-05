@@ -13,7 +13,9 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Code
 
 ## What you get
 
-- **The site** at `https://example.com`, served by nginx, with PHP if you want it (plus the extensions most tutorials use, such as `mbstring`, `gd` and SQLite).
+- **The site** at `https://example.com`, served by nginx, with PHP if you want it (plus the extensions most tutorials use, such as `mbstring`, `gd` and SQLite), and Python (a Flask app) if you want that.
+- **A private folder** for the site's data, such as a SQLite database the editor can look inside; optionally MariaDB for MySQL tutorials.
+- **Packages** listed in `composer.json` or `requirements.txt`, installed a few seconds after the list is saved.
 - **The editor** at `https://edit.example.com`:
   - a file list with new file, new folder, rename/move, delete and upload (or drag files onto it)
   - syntax highlighting, auto-closing tags and brackets, search with Ctrl+F
@@ -28,12 +30,13 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Code
   - copy a file's path or an `<img>` tag from the file list, and download the whole site as a `.zip`
   - a login page that keeps a computer logged in for 30 days after its last visit
 - **HTTPS** for both, from Let's Encrypt, renewed automatically.
-- **Isolation**: the learner's PHP runs as its own user and can only see the site's folder. The editor can't touch anything outside it either.
+- **Isolation**: the learner's code runs as its own user, can only write in `private/`, and PHP can only see the site's folder. The editor can't touch anything outside it either.
+- **More than one learner** if you like: running setup again adds another site with its own editor.
 - **Search engines** stay away from the editor. Setup asks whether they may find the site.
 
 ## Who it's for
 
-People starting out with web development, and the parents, teachers or mentors who set up a server for them. If you already use VS Code and Git, you don't need this. It is not a hosting panel either: one site, one editor, one learner.
+People starting out with web development, and the parents, teachers or mentors who set up a server for them. If you already use VS Code and Git, you don't need this. It is not a hosting panel either: one site and one editor per learner, and a few learners at most on a server.
 
 ## What you need
 
@@ -59,7 +62,7 @@ Setup asks for the two domains, the folder for the site's files, whether to run 
 ```bash
 sudo pagepotter status      # what's set up, and whether the site and the editor answer
 sudo pagepotter update      # get the newest version and set it up again, no questions
-sudo pagepotter setup       # change an answer (press Enter to keep the others)
+sudo pagepotter setup       # change an answer (Enter keeps the others), or add another learner
 sudo pagepotter password    # new editor login; logs out every browser
 sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 ```

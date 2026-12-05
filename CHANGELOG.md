@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Installs from 0.3 keep working as they are after `sudo pagepotter update`: the new questions count as no until `sudo pagepotter setup` asks them.
+
+- More than one learner: `sudo pagepotter setup` and `+` at "Which site" adds another site with its own domains, folder, editor, login and users (`pagepotter-2`, `pagepotter-3`, ...). `update`, `apply` and `status` handle all of them; `password` and `uninstall` ask which, or take its domain. The first learner keeps every name it had.
+- A private folder: with PHP or Python on, `private/` in the site folder is the one place the site's code may write (an ACL gives the site's user that), and visitors can't open it. The editor shows it with a lock.
+- SQLite: the editor opens `.db`, `.sqlite` and `.sqlite3` files to show their tables and run `SELECT`s, read-only.
+- Python: a Flask app in `app.py`, for every address that isn't a file. It runs as the site's user in a systemd service with memory and CPU limits, and starts again when a `.py` file changes. Mistakes and `print()` show on the page and under Errors, trimmed to the lines from the site's own files.
+- Packages from a file: `composer.json` and `requirements.txt` are installed a few seconds after they're saved, by a systemd watcher that runs as the owner of the site's files in a sandbox, with composer's scripts and plugins off. What the install says shows under Errors. `vendor/` and the lists are never served.
+- MariaDB, optional: a database and a user per site, with the login in `private/database.txt`.
+- The checks also write in `private/` as the site, open it as a visitor, ask the Python app, and log in to MariaDB.
+
 ## v0.3.0 (2026-12-05)
 
 - Typing help: Plain (the editor types only what you type, like Notepad), Helpers (colours, indenting, closing tags and brackets), Full (also suggestions and Emmet; where it starts), or a custom mix, including suggestions only on Ctrl+Space. The choice is saved on the server, so it follows the learner to any computer.
@@ -9,6 +21,19 @@
 - The preview can show the page at a phone's, a tablet's or a laptop's width, made smaller when the pane is narrower.
 - **⤓ .zip** downloads the whole site, written straight to the browser (no temporary copy on the server).
 - The checks also make sure the site's PHP errors reach the editor's list.
+
+### Known issues and limitations
+
+- Not yet installed on a real server: tested in a sandbox with stand-ins for nginx, php-fpm, certbot and systemd, and in a headless browser.
+- `pagepotter update` follows the main branch, not releases.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox.
+- One learner per server.
+- The site's PHP can't write anywhere, so a SQLite database or a form that saves to a file has nowhere to go.
+- No Python, no packages from `composer.json` or `requirements.txt`, and no MariaDB.
+- File history keeps text files only, so a deleted picture can't be brought back.
+- The Errors list reads the newest 64 KB of each log.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login, no two-factor login, and no backups of the site's files.
 
 ## v0.2.0 (2026-12-05)
 
