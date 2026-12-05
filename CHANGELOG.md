@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 (2026-12-05)
 
 Installs from 0.3 keep working as they are after `sudo pagepotter update`: the new questions count as no until `sudo pagepotter setup` asks them.
 
