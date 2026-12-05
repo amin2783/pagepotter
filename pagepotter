@@ -1,0 +1,1426 @@
+#!/usr/bin/python3 -I
+"""pagepotter: a website plus a browser code editor for learning web development by hand.
+https://github.com/amin2783/pagepotter
+
+Run it as root:
+  sudo pagepotter setup       answer a few questions (the first time, or to change an answer), then set it all up
+  sudo pagepotter update      get the newest pagepotter and set it up again with the same answers
+  sudo pagepotter status      show the settings and check that the site and the editor answer
+  sudo pagepotter password    give the editor a new login (logs out every browser)
+  sudo pagepotter uninstall   remove pagepotter; the site's files are never deleted
+  sudo pagepotter apply       set everything up again from the last answers, without questions
+
+Before changing anything, pagepotter saves nginx's and php-fpm's settings to
+/var/backups/pagepotter/ and puts them back if something fails, so other sites on the server
+keep working. docs/setup.md lists every file it touches.
+"""
+import calendar
+import fcntl
+import getpass
+import glob
+import http.client
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+# Tests only: PAGEPOTTER_TEST_ROOT puts every server path under a fake / (sudo never passes it on).
+ROOT = os.environ.get('PAGEPOTTER_TEST_ROOT', '').rstrip('/')
+CHECK_PORT = int(os.environ.get('PAGEPOTTER_TEST_PORT', '443')) if ROOT else 443
+if not ROOT:
+    os.environ['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+os.umask(0o022)
+
+SRC = os.path.dirname(os.path.realpath(__file__))
+CODE_DIR = '/opt/pagepotter'              # a git clone of pagepotter; the editor is served from it
+CONF_DIR = '/etc/pagepotter'
+CONF_FILE = CONF_DIR + '/pagepotter.conf'   # the answers from the last setup
+EDITOR_CONF = CONF_DIR + '/editor.json'     # what the editor needs to know (read-only for it)
+LOGIN_FILE = CONF_DIR + '/login.json'       # editor username, password hash, cookie secret
+DISABLED_DIR = CONF_DIR + '/disabled'       # nginx files pagepotter took over, kept for uninstall
+DISABLED_LIST = DISABLED_DIR + '/list.json'
+STATE_DIR = '/var/lib/pagepotter'           # what the editor writes (wrong-password counts)
+BACKUP_DIR = '/var/backups/pagepotter'
+KEEP_BACKUPS = 20
+ACME_ROOT = '/var/www/pagepotter-acme'
+LE_DIR = '/etc/letsencrypt'
+DEFAULT_OWNER = 'pagepotter'        # owns the site files when the folder is new; the editor runs as the owner
+SITE_PHP_USER = 'pagepotter-site'   # the learner's PHP runs as this user, which can't write anywhere
+EDITOR_SOCK = '/run/php/pagepotter-editor.sock'
+SITE_SOCK = '/run/php/pagepotter-site.sock'
+EDITOR_TMP = '/var/lib/php/pagepotter-editor-tmp'
+SITE_TMP = '/var/lib/php/pagepotter-site-tmp'
+NGX_AVAIL = '/etc/nginx/sites-available'
+NGX_ENABLED = '/etc/nginx/sites-enabled'
+NGX_SITE = NGX_AVAIL + '/pagepotter-site'
+NGX_EDITOR = NGX_AVAIL + '/pagepotter-editor'
+NGX_SSL = '/etc/nginx/snippets/pagepotter-ssl.conf'
+RENEW_HOOK = LE_DIR + '/renewal-hooks/deploy/pagepotter-reload-nginx.sh'
+CMD_LINK = '/usr/local/sbin/pagepotter'
+# Left over from pagepotter 0.1, removed once the new layout works:
+OLD_CONFIG = STATE_DIR + '/config.json'
+OLD_LOGIN = STATE_DIR + '/login.json'
+OLD_UPDATE_CMD = '/usr/local/sbin/pagepotter-update'
+
+PHP_EXTRAS = ['mbstring', 'gd', 'curl', 'xml', 'zip', 'sqlite3']   # what most beginner PHP tutorials expect
+# No shell from PHP, and no putenv() (with mail() it can load any library and get around this list).
+DISABLED_FUNCS = 'exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,dl,putenv'
+ANSWER_KEYS = ['SITE_DOMAIN', 'EDITOR_DOMAIN', 'SITE_ROOT', 'OWNER', 'PHP', 'PHP_EXTRAS', 'INDEXABLE']
+SUPPORTED_OS = {('ubuntu', '24.04'), ('ubuntu', '26.04'), ('debian', '12'), ('debian', '13')}
+
+# --- output and questions ------------------------------------------------------------------
+if sys.stdout.isatty():
+    B, G, Y, R, N = '\033[1m', '\033[32m', '\033[33m', '\033[31m', '\033[0m'
+else:
+    B = G = Y = R = N = ''
+
+
+def step(text):
+    print(f'\n{B}== {text} =={N}', flush=True)
+
+
+def say(text):
+    print(f'   {text}', flush=True)
+
+
+def ok(text):
+    print(f'   {G}✓{N} {text}', flush=True)
+
+
+def warn(text):
+    sys.stdout.flush()
+    print(f'   {Y}!{N} {text}', file=sys.stderr, flush=True)
+
+
+class Stop(Exception):
+    """Ends the command with a message for the person running it (exit code 1)."""
+
+
+def ask(question, default=''):
+    hint = f' [{default}]' if default else ''
+    try:
+        answer = input(f'   {question}{hint}: ').strip()
+    except EOFError:
+        print()
+        answer = ''
+    return answer or default
+
+
+def ask_yn(question, default):
+    hint = '[Y/n]' if default else '[y/N]'
+    try:
+        answer = input(f'   {question} {hint}: ').strip().lower()
+    except EOFError:
+        print()
+        answer = ''
+    return default if not answer else answer.startswith('y')
+
+
+def need_root():
+    if not ROOT and os.geteuid() != 0:
+        raise Stop('run it as root, with sudo in front')
+
+
+def need_terminal():
+    if not sys.stdin.isatty():
+        raise Stop('this asks questions, so run it in a terminal')
+
+
+def setup_command():
+    return 'sudo pagepotter setup' if os.path.islink(P(CMD_LINK)) else f'sudo bash {CODE_DIR}/setup.sh'
+
+
+# --- commands and files --------------------------------------------------------------------
+def P(path):
+    """Where a server path really is: the same path, except in tests."""
+    return ROOT + path
+
+
+def run(cmd, check=True, capture=False, merge=False, input=None):
+    """Run a command. capture: return its output instead of showing it (merge: with its errors).
+    check: stop when it fails."""
+    try:
+        r = subprocess.run(cmd, input=input, text=True,
+                           stdout=subprocess.PIPE if capture else None,
+                           stderr=subprocess.STDOUT if merge else None)
+    except FileNotFoundError:
+        r = subprocess.CompletedProcess(cmd, 127, '', '')
+    if check and r.returncode != 0:
+        detail = (r.stdout or '').strip()
+        raise Stop(' '.join(cmd) + ' failed' + (':\n' + detail if detail else ''))
+    return r
+
+
+def out(cmd):
+    """What a command prints, or '' when it fails (its error messages are not shown)."""
+    r = run(cmd, check=False, capture=True, merge=True)
+    return r.stdout.strip() if r.returncode == 0 else ''
+
+
+def git(*args, check=True):
+    return run(['git', '-c', 'safe.directory=' + SRC, '-C', SRC, *args], check=check, capture=True, merge=True)
+
+
+CREATED = []   # files this run made; a rollback removes them
+
+
+def read(path):
+    try:
+        with open(P(path), encoding='utf-8') as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ''
+
+
+def write(path, text, mode=0o644, owner='root:root'):
+    """Write a whole file in one step (a new file, then rename), with its mode and owner."""
+    full = P(path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    if not os.path.lexists(full):
+        CREATED.append(path)
+    tmp = full + '.pagepotter-new'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    if owner != 'root:root':
+        run(['chown', owner, tmp])
+    os.replace(tmp, full)
+
+
+def chown(path, owner, recursive=False):
+    run(['chown'] + (['-R'] if recursive else []) + [owner, P(path)])
+
+
+def mkdir(path, mode=0o755, owner=None):
+    full = P(path)
+    os.makedirs(full, exist_ok=True)
+    os.chmod(full, mode)
+    if owner:
+        chown(path, owner)
+
+
+def remove(path):
+    full = P(path)
+    if os.path.islink(full) or os.path.isfile(full):
+        os.unlink(full)
+    elif os.path.isdir(full):
+        shutil.rmtree(full)
+
+
+def link(target, path):
+    """A symlink at path pointing to target."""
+    full = P(path)
+    if os.path.islink(full) and os.readlink(full) == P(target):
+        return
+    if os.path.lexists(full):
+        os.unlink(full)
+    else:
+        CREATED.append(path)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    os.symlink(P(target), full)
+
+
+def fill(template, **values):
+    """Put values into a template's {{NAME}} places."""
+    return re.sub(r'\{\{(\w+)\}\}', lambda m: str(values[m.group(1)]), template)
+
+
+def version():
+    v = ''
+    try:
+        with open(SRC + '/VERSION', encoding='utf-8') as f:
+            v = f.read().strip()
+    except OSError:
+        pass
+    commit = git('rev-parse', '--short', 'HEAD', check=False).stdout.strip() if os.path.isdir(SRC + '/.git') else ''
+    if commit and not re.fullmatch(r'[0-9a-f]{4,40}', commit):
+        commit = ''
+    return f'{v or "?"} ({commit})' if commit else (v or '?')
+
+
+# --- answers --------------------------------------------------------------------------------
+def load_answers():
+    a = {'SITE_DOMAIN': '', 'EDITOR_DOMAIN': '', 'SITE_ROOT': '', 'OWNER': '', 'PHP': 'yes',
+         'PHP_EXTRAS': '', 'INDEXABLE': 'no', 'EXISTING_SITE': 'no'}   # EXISTING_SITE: from 0.1
+    for line in read(CONF_FILE).splitlines():
+        m = re.fullmatch(r'\s*([A-Z_]+)="([^"]*)"\s*', line)
+        if m and m.group(1) in a:
+            a[m.group(1)] = m.group(2)
+    return a
+
+
+def save_answers(a):
+    lines = ['# pagepotter answers (written by pagepotter; "sudo pagepotter setup" changes them)']
+    lines += [f'{key}="{a[key]}"' for key in ANSWER_KEYS]
+    write(CONF_FILE, '\n'.join(lines) + '\n')
+
+
+def valid_domain(d):
+    return re.fullmatch(r'([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}', d) is not None
+
+
+SYSTEM_DIRS = {'/', '/etc', '/usr', '/var', '/root', '/home', '/opt', '/bin', '/sbin', '/lib', '/boot',
+               '/dev', '/proc', '/sys', '/run', '/tmp', '/var/www', '/srv'}
+
+
+def valid_root(path):
+    return (re.fullmatch(r'/[A-Za-z0-9._/-]+', path) is not None and '..' not in path.split('/')
+            and path.rstrip('/') not in SYSTEM_DIRS and not path.startswith(CODE_DIR))
+
+
+# --- server facts ---------------------------------------------------------------------------
+def php_version():
+    """The newest PHP with php-fpm installed, e.g. 8.3."""
+    found = [d.split('/')[-2] for d in glob.glob(P('/etc/php/*/fpm'))]
+    found.sort(key=lambda v: [int(x) for x in v.split('.') if x.isdigit()])
+    return found[-1] if found else ''
+
+
+def pool_dirs():
+    return sorted(d[len(ROOT):] for d in glob.glob(P('/etc/php/*/fpm/pool.d')))
+
+
+def user_exists(name):
+    return run(['id', name], check=False, capture=True, merge=True).returncode == 0
+
+
+def group_of(user):
+    return out(['id', '-gn', user]) or user
+
+
+def owner_of(path):
+    uid = os.stat(P(path)).st_uid
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def add_system_user(name):
+    run(['useradd', '--system', '--no-create-home', '--home-dir', '/nonexistent', '--shell', '/usr/sbin/nologin', name])
+
+
+def cert_exists(domain):
+    return os.path.isfile(P(f'{LE_DIR}/live/{domain}/fullchain.pem'))
+
+
+def cert_days(domain):
+    """Days until a certificate runs out, or None."""
+    end = out(['openssl', 'x509', '-enddate', '-noout', '-in', P(f'{LE_DIR}/live/{domain}/fullchain.pem')])
+    try:
+        t = time.strptime(end.split('=', 1)[1], '%b %d %H:%M:%S %Y %Z')
+    except (IndexError, ValueError):
+        return None
+    return int((calendar.timegm(t) - time.time()) // 86400)
+
+
+def strip_comments(text):
+    return re.sub(r'#[^\n]*', '', text)
+
+
+def server_names(text):
+    names = []
+    for m in re.finditer(r'\bserver_name\s+([^;]*);', strip_comments(text)):
+        names += m.group(1).split()
+    return names
+
+
+def others_serving(domains):
+    """{file: its server names} for nginx files (not pagepotter's) that serve any of the domains."""
+    found = {}
+    for folder, ending in ((NGX_ENABLED, ''), ('/etc/nginx/conf.d', '.conf')):
+        try:
+            names = sorted(os.listdir(P(folder)))
+        except OSError:
+            continue
+        for name in names:
+            if name.startswith('pagepotter-') or not name.endswith(ending):
+                continue
+            path = f'{folder}/{name}'
+            served = server_names(read(path))
+            if any(d in served for d in domains):
+                found[path] = served
+    return found
+
+
+def takeover_problem(path, names, ours):
+    """Why pagepotter can't switch this nginx file off, or '' if it can."""
+    if re.search(r'\bdefault_server\b', strip_comments(read(path))):
+        return 'it is the default site for every name nginx doesn\'t know'
+    extra = [n for n in names if n not in ours]
+    if extra:
+        return 'it also serves ' + ', '.join(extra)
+    return ''
+
+
+def disabled_records():
+    try:
+        records = json.loads(read(DISABLED_LIST) or '[]')
+    except ValueError:
+        return []
+    return [r for r in records if isinstance(r, dict) and 'from' in r and 'to' in r]
+
+
+def lets_encrypt_account_exists():
+    return bool(glob.glob(P(LE_DIR + '/accounts/*/directory/*')))
+
+
+# --- backup and rollback --------------------------------------------------------------------
+_lock = None
+
+
+def lock():
+    """Only one pagepotter command changes the server at a time."""
+    global _lock
+    if _lock:
+        return
+    _lock = open(P('/run/pagepotter.lock'), 'w')
+    try:
+        fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Stop('another pagepotter command is running; wait for it to finish') from None
+
+
+def backup():
+    mkdir(BACKUP_DIR, 0o700)
+    path = BACKUP_DIR + time.strftime('/before-%Y%m%d-%H%M%S')
+    n = 1
+    while os.path.exists(P(path + ('' if n == 1 else f'-{n}') + '.tar.gz')):
+        n += 1
+    path += ('' if n == 1 else f'-{n}') + '.tar.gz'
+    parts = ['etc/nginx'] + [d.lstrip('/') for d in pool_dirs()]
+    if os.path.isdir(P(CONF_DIR)):
+        parts.append(CONF_DIR.lstrip('/'))
+    run(['tar', '-czf', P(path), '-C', P('/'), *parts], capture=True, merge=True)
+    for old in sorted(glob.glob(P(BACKUP_DIR + '/before-*.tar.gz')))[:-KEEP_BACKUPS]:
+        os.unlink(old)
+    ok(f'nginx and php-fpm settings saved to {path}')
+    return path
+
+
+def rollback(saved, phpv):
+    warn('putting the previous nginx and php-fpm settings back')
+    for path in reversed(CREATED):
+        try:
+            remove(path)
+        except OSError:
+            pass
+    if run(['tar', '-xzf', P(saved), '-C', P('/')], check=False).returncode == 0:
+        ok(f'restored from {saved}')
+    if phpv and run(['systemctl', 'reload', f'php{phpv}-fpm'], check=False).returncode != 0:
+        run(['systemctl', 'restart', f'php{phpv}-fpm'], check=False)
+    if run(['nginx', '-t'], check=False, capture=True, merge=True).returncode == 0:
+        run(['systemctl', 'reload', 'nginx'], check=False)
+    else:
+        warn("nginx still rejects its settings: see 'nginx -t'")
+
+
+def reload_nginx():
+    r = run(['nginx', '-t'], check=False, capture=True, merge=True)
+    if r.returncode != 0:
+        raise Stop('nginx rejects the new settings:\n' + r.stdout.strip())
+    run(['systemctl', 'reload', 'nginx'])
+
+
+def reload_fpm(v):
+    r = run([f'php-fpm{v}', '-t'], check=False, capture=True, merge=True)
+    if r.returncode != 0:
+        raise Stop('php-fpm rejects the new settings:\n' + r.stdout.strip())
+    if run(['systemctl', 'reload', f'php{v}-fpm'], check=False).returncode != 0:
+        run(['systemctl', 'restart', f'php{v}-fpm'])
+
+
+def wait_socket(path):
+    for _ in range(40):
+        try:
+            if stat.S_ISSOCK(os.stat(P(path)).st_mode):
+                return True
+        except OSError:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+# --- what pagepotter writes -----------------------------------------------------------------
+HEADER = '# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.\n'
+
+TLS_SNIPPET = HEADER + '''ssl_protocols TLSv1.2 TLSv1.3;
+ssl_prefer_server_ciphers off;
+ssl_session_cache shared:pagepotter_tls:10m;
+ssl_session_timeout 1d;
+ssl_session_tickets off;
+'''
+
+HTTP_SERVER = r'''
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{DOMAIN}};
+
+    # Let's Encrypt checks the domain here; everyone else goes to https.
+    location ^~ /.well-known/acme-challenge/ {
+        root {{ACME}};
+        default_type text/plain;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+'''
+
+TLS_LINES = r'''    ssl_certificate {{LE}}/live/{{DOMAIN}}/fullchain.pem;
+    ssl_certificate_key {{LE}}/live/{{DOMAIN}}/privkey.pem;
+    include {{SSL}};'''
+
+SITE_SERVER = r'''
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name {{DOMAIN}};
+{{TLS}}
+
+    root {{SITE_ROOT}};
+    index {{INDEX}};
+    client_max_body_size 50m;
+
+    # Browsers check for a newer copy every time, so a saved change shows on reload.
+    add_header Cache-Control "no-cache" always;
+{{NOINDEX}}
+    location / {
+        try_files $uri $uri/ =404;
+    }
+{{PHP}}
+    # No dotfiles (.git, .env, ...), except what Let's Encrypt needs.
+    location ~ /\.(?!well-known) {
+        deny all;
+    }
+}
+'''
+
+NOINDEX = r'''    # Keep search engines out ("sudo pagepotter setup" asks; run it again to change this).
+    add_header X-Robots-Tag "noindex, nofollow" always;
+'''
+
+SITE_PHP = r'''    location ~ \.php$ {
+        try_files $fastcgi_script_name =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_pass unix:{{SOCK}};
+        fastcgi_read_timeout 60s;
+    }
+'''
+
+EDITOR_SERVER = r'''
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name {{DOMAIN}};
+{{TLS}}
+
+    client_max_body_size 55m;
+    gzip_types text/css text/javascript application/javascript application/json;
+    gzip_vary on;
+
+    # The editor never shows up in search results. (The last line tells pagepotter's checks
+    # that nginx is using these settings.)
+    location = /robots.txt {
+        default_type text/plain;
+        add_header X-Robots-Tag "noindex, nofollow" always;
+        return 200 "User-agent: *\nDisallow: /\n# {{MARK}}\n";
+    }
+    # The code editor libraries: versioned folders, so browsers keep them for a year.
+    location ^~ /assets/ {
+        alias {{CODE}}/editor/assets/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Robots-Tag "noindex, nofollow" always;
+        access_log off;
+    }
+    # Everything else is the editor, which shows its login page until the browser is logged in.
+    location / {
+        add_header Strict-Transport-Security "max-age=15552000" always;
+        add_header X-Robots-Tag "noindex, nofollow" always;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME {{CODE}}/editor/index.php;
+        fastcgi_pass unix:{{SOCK}};
+        fastcgi_read_timeout 120s;
+    }
+}
+'''
+
+EDITOR_POOL = '''; The pagepotter editor (written by pagepotter; changes here get lost). It runs as {{OWNER}},
+; the owner of the site's files, and can only open the site folder, its own code, its
+; settings and its state.
+[pagepotter-editor]
+user = {{OWNER}}
+group = {{GROUP}}
+listen = {{SOCK}}
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 2
+pm.process_idle_timeout = 30s
+pm.max_requests = 200
+request_terminate_timeout = 120s
+php_admin_value[open_basedir] = {{BASEDIR}}
+php_admin_value[upload_tmp_dir] = {{TMP}}
+php_admin_value[sys_temp_dir] = {{TMP}}
+php_admin_value[disable_functions] = {{DISABLED}}
+php_admin_value[upload_max_filesize] = 50M
+php_admin_value[post_max_size] = 55M
+php_admin_value[max_file_uploads] = 50
+php_admin_value[memory_limit] = 128M
+php_admin_flag[display_errors] = off
+php_admin_flag[log_errors] = on
+'''
+
+SITE_POOL = '''; PHP for https://{{DOMAIN}} (written by pagepotter; changes here get lost). It runs as
+; {{USER}}, which can read the site but not change it, and only inside {{SITE_ROOT}}.
+[pagepotter-site]
+user = {{USER}}
+group = {{USER}}
+listen = {{SOCK}}
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 4
+pm.process_idle_timeout = 30s
+pm.max_requests = 300
+request_terminate_timeout = 60s
+php_admin_value[open_basedir] = {{SITE_ROOT}}:{{TMP}}:/var/lib/php/sessions
+php_admin_value[upload_tmp_dir] = {{TMP}}
+php_admin_value[sys_temp_dir] = {{TMP}}
+php_admin_value[disable_functions] = {{DISABLED}}
+php_admin_value[upload_max_filesize] = 50M
+php_admin_value[post_max_size] = 50M
+php_admin_value[memory_limit] = 64M
+php_admin_value[max_execution_time] = 30
+php_admin_flag[allow_url_include] = off
+; show mistakes on the page while learning (32767 = E_ALL)
+php_flag[display_errors] = on
+php_value[error_reporting] = 32767
+'''
+
+FIRST_PAGE = '''<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Hello</title>
+</head>
+<body>
+<h1>Hello!</h1>
+<p>Change this page at https://{{EDITOR}}</p>
+</body>
+</html>
+'''
+
+PHP_HASH = r'''[$u, $p] = explode("\n", stream_get_contents(STDIN), 2);
+echo json_encode(["user" => $u, "hash" => password_hash($p, PASSWORD_DEFAULT),
+                  "secret" => bin2hex(random_bytes(32))], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";'''
+
+PHP_PROBE = r'''<?php
+$u = function_exists("posix_geteuid") ? (posix_getpwuid(posix_geteuid())["name"] ?? "?") : "?";
+echo "user=$u basedir=" . ini_get("open_basedir"), "\n";
+echo "missing=", implode(",", array_filter(explode(" ", "{{EXTRAS}}"), fn($e) => !extension_loaded($e)));
+'''
+
+
+def tls_lines(domain):
+    return fill(TLS_LINES, LE=LE_DIR, DOMAIN=domain, SSL=NGX_SSL)
+
+
+def site_config(a):
+    php = a['PHP'] == 'yes'
+    return HEADER + fill(HTTP_SERVER, DOMAIN=a['SITE_DOMAIN'], ACME=ACME_ROOT) + fill(
+        SITE_SERVER, DOMAIN=a['SITE_DOMAIN'], TLS=tls_lines(a['SITE_DOMAIN']), SITE_ROOT=a['SITE_ROOT'],
+        INDEX='index.php index.html index.htm' if php else 'index.html index.htm',
+        NOINDEX='' if a['INDEXABLE'] == 'yes' else NOINDEX,
+        PHP=fill(SITE_PHP, SOCK=SITE_SOCK) if php else '')
+
+
+def editor_config(a, mark):
+    return HEADER + fill(HTTP_SERVER, DOMAIN=a['EDITOR_DOMAIN'], ACME=ACME_ROOT) + fill(
+        EDITOR_SERVER, DOMAIN=a['EDITOR_DOMAIN'], TLS=tls_lines(a['EDITOR_DOMAIN']), MARK=mark,
+        CODE=CODE_DIR, SOCK=EDITOR_SOCK)
+
+
+# --- setting things up ----------------------------------------------------------------------
+def apt_install(names):
+    say('installing: ' + ' '.join(names))
+    env_cmd = ['env', 'DEBIAN_FRONTEND=noninteractive']
+    run(env_cmd + ['apt-get', 'update', '-qq'])
+    run(env_cmd + ['apt-get', 'install', '-y', '-qq', *names])
+
+
+def packages(a):
+    step('Packages')
+    need = [c for c in ('nginx', 'certbot', 'openssl') if not shutil.which(c)]
+    if not shutil.which('php'):
+        need.append('php-cli')
+    if not php_version():
+        need.append('php-fpm')
+    if need:
+        apt_install(need)
+    v = php_version()
+    if not v:
+        raise Stop("php-fpm is installed but its folder under /etc/php wasn't found")
+    run(['systemctl', 'enable', '--now', 'nginx', f'php{v}-fpm'], capture=True, merge=True)
+    nginx_v = run(['nginx', '-v'], check=False, capture=True, merge=True).stdout.strip().split('/')[-1]
+    certbot_v = (out(['certbot', '--version']).split() or ['?'])[-1]
+    ok(f'nginx {nginx_v}, PHP {v}, certbot {certbot_v}')
+    if a['PHP'] == 'yes' and a['PHP_EXTRAS'] == 'yes':
+        # Extensions are for every PHP on the server, so a failure here only warns.
+        missing = [f'php{v}-{e}' for e in PHP_EXTRAS
+                   if 'ok installed' not in out(['dpkg-query', '-W', '-f=${Status}', f'php{v}-{e}'])]
+        if missing:
+            try:
+                apt_install(missing)
+            except Stop as e:
+                warn(f'{e}\n     The site works without them; try again later with: sudo pagepotter apply')
+        ok('PHP extensions: ' + ' '.join(PHP_EXTRAS))
+    return v
+
+
+def users_and_folders(a, chown_ok):
+    step('Users and folders')
+    root = a['SITE_ROOT']
+    new_folder = not os.path.isdir(P(root))
+    owner = DEFAULT_OWNER if new_folder else owner_of(root)
+    handed_over = False
+    if owner == 'root':
+        if not chown_ok:
+            raise Stop(f'{root} belongs to root, and the editor must not run as root. Run: {setup_command()}')
+        owner, handed_over = DEFAULT_OWNER, True
+    if not user_exists(owner):
+        add_system_user(owner)
+        ok(f'created user {owner} (no login) to own the site files')
+    group = group_of(owner)
+    owner_group = f'{owner}:{group}'
+    if new_folder:
+        mkdir(root, 0o755, owner_group)
+        write(root + '/index.html', fill(FIRST_PAGE, EDITOR=a['EDITOR_DOMAIN']), owner=owner_group)
+        ok(f'made {root} with a first index.html')
+    elif handed_over:
+        chown(root, owner_group, recursive=True)
+        ok(f'{root} now belongs to {owner}')
+    else:
+        ok(f'{root} (owner {owner}, which the editor runs as)')
+    if a['PHP'] == 'yes' and not user_exists(SITE_PHP_USER):
+        add_system_user(SITE_PHP_USER)
+        ok(f'created user {SITE_PHP_USER} (no login) for the site\'s PHP')
+    mkdir(STATE_DIR, 0o700, owner_group)
+    mkdir(EDITOR_TMP, 0o700, owner_group)
+    if a['PHP'] == 'yes':
+        mkdir(SITE_TMP, 0o700, f'{SITE_PHP_USER}:{SITE_PHP_USER}')
+    mkdir(ACME_ROOT)
+    mkdir(CONF_DIR)
+    a['OWNER'] = owner
+    return group
+
+
+def code_ready():
+    step('Editor')
+    # The editor is served straight from this folder; nginx and the editor's user only read it.
+    run(['chmod', '-R', 'a+rX', SRC + '/editor'])
+    os.chmod(SRC + '/pagepotter', 0o755)
+    link(CODE_DIR + '/pagepotter', CMD_LINK)
+    ok(f'editor {version()} served from {CODE_DIR}/editor; the pagepotter command is ready')
+
+
+def ask_login():
+    while True:
+        user = ask('Editor username', 'learner')
+        if re.fullmatch(r'[A-Za-z0-9._-]{1,32}', user):
+            break
+        warn('use only letters, digits, . _ -')
+    while True:
+        password = getpass.getpass('   Editor password (8+ characters): ')
+        if len(password) < 8:
+            warn('too short')
+            continue
+        if getpass.getpass('   Same password again: ') == password:
+            return user, password
+        warn("they don't match, try again")
+
+
+def write_login(user, password, group):
+    """login.json: the username, a bcrypt hash and a fresh secret that signs the login cookie."""
+    if not shutil.which('php'):
+        raise Stop('the php command is missing')
+    # The password goes in on stdin, so it never shows in the process list.
+    r = run(['php', '-r', PHP_HASH], capture=True, input=user + '\n' + password)
+    try:
+        good = isinstance(json.loads(r.stdout).get('hash'), str)
+    except ValueError:
+        good = False
+    if not good:
+        raise Stop('php could not hash the password')
+    write(LOGIN_FILE, r.stdout, mode=0o640, owner='root:' + group)
+    ok(f'editor login saved for "{user}" (browsers that were logged in have to log in again)')
+
+
+def keep_login(group):
+    if os.path.isfile(P(LOGIN_FILE)):
+        os.chmod(P(LOGIN_FILE), 0o640)
+        chown(LOGIN_FILE, 'root:' + group)
+    elif os.path.isfile(P(OLD_LOGIN)):
+        write(LOGIN_FILE, read(OLD_LOGIN), mode=0o640, owner='root:' + group)
+        ok(f'editor login moved to {LOGIN_FILE}')
+    else:
+        raise Stop('there is no editor login yet. Run: sudo pagepotter password')
+
+
+def php_pools(a, v, group):
+    step('PHP')
+    pool_dir = f'/etc/php/{v}/fpm/pool.d'
+    other_versions = set()
+    for d in pool_dirs():
+        for f in glob.glob(P(d + '/pagepotter-*.conf')):
+            os.unlink(f)
+            if d != pool_dir:
+                other_versions.add(d.split('/')[3])
+    basedir = ':'.join([a['SITE_ROOT'], CODE_DIR + '/editor', EDITOR_CONF, LOGIN_FILE, STATE_DIR, EDITOR_TMP])
+    write(pool_dir + '/pagepotter-editor.conf', fill(
+        EDITOR_POOL, OWNER=a['OWNER'], GROUP=group, SOCK=EDITOR_SOCK, BASEDIR=basedir, TMP=EDITOR_TMP,
+        DISABLED=DISABLED_FUNCS))
+    if a['PHP'] == 'yes':
+        write(pool_dir + '/pagepotter-site.conf', fill(
+            SITE_POOL, DOMAIN=a['SITE_DOMAIN'], USER=SITE_PHP_USER, SOCK=SITE_SOCK, SITE_ROOT=a['SITE_ROOT'],
+            TMP=SITE_TMP, DISABLED=DISABLED_FUNCS))
+    reload_fpm(v)
+    for other in sorted(other_versions):   # pagepotter's pools used to be there (PHP was upgraded)
+        run(['systemctl', 'reload', f'php{other}-fpm'], check=False)
+    if not wait_socket(EDITOR_SOCK):
+        raise Stop(f"php-fpm didn't open {EDITOR_SOCK}")
+    if a['PHP'] == 'yes' and not wait_socket(SITE_SOCK):
+        raise Stop(f"php-fpm didn't open {SITE_SOCK}")
+    ok("php-fpm pools running (they start PHP only when it's used)")
+
+
+def take_over(paths, domains):
+    """Switch other nginx files off by moving them to DISABLED_DIR; uninstall puts them back."""
+    records = disabled_records()
+    mkdir(DISABLED_DIR)
+    for path in paths:
+        dest = f'{DISABLED_DIR}/{os.path.basename(path)}'
+        n = 2
+        while os.path.lexists(P(dest)):
+            dest = f'{DISABLED_DIR}/{os.path.basename(path)}.{n}'
+            n += 1
+        served = list(dict.fromkeys(d for d in server_names(read(path)) if d in domains))
+        shutil.move(P(path), P(dest))
+        CREATED.append(dest)
+        records.append({'from': path, 'to': dest, 'domains': served})
+        ok(f'switched {path} off (kept as {dest})')
+    write(DISABLED_LIST, json.dumps(records, indent=2) + '\n')
+
+
+def nginx_and_certificates(a, takeover, le_register):
+    step('nginx and certificates')
+    write(NGX_SSL, TLS_SNIPPET)
+    if takeover:
+        take_over(takeover, [a['SITE_DOMAIN'], a['EDITOR_DOMAIN']])
+    files = [(a['EDITOR_DOMAIN'], NGX_EDITOR), (a['SITE_DOMAIN'], NGX_SITE)]
+    missing = [(d, f) for d, f in files if not cert_exists(d)]
+    if missing:
+        # First plain http, so Let's Encrypt can check that the names point here.
+        for d, f in missing:
+            write(f, HEADER + fill(HTTP_SERVER, DOMAIN=d, ACME=ACME_ROOT))
+            link(f, f'{NGX_ENABLED}/{os.path.basename(f)}')
+        reload_nginx()
+        if le_register:
+            run(['certbot', 'register', '--agree-tos', '--non-interactive', *le_register], capture=True, merge=True)
+            ok("registered with Let's Encrypt")
+        for d, f in missing:
+            say(f"asking Let's Encrypt for a certificate for {d}…")
+            r = run(['certbot', 'certonly', '--webroot', '-w', ACME_ROOT, '-d', d, '--non-interactive',
+                     '--keep-until-expiring'], check=False, capture=True, merge=True)
+            if r.returncode != 0:
+                print('\n'.join(r.stdout.strip().splitlines()[-15:]), file=sys.stderr)
+                raise Stop(f"certbot couldn't get a certificate for {d} (is its DNS right, and port 80 open?)")
+            ok(f'certificate for {d}')
+    write(RENEW_HOOK, '#!/bin/sh\n# pagepotter: load renewed certificates\nsystemctl reload nginx\n', mode=0o755)
+    mark = 'config ' + secrets.token_hex(4)
+    write(NGX_EDITOR, editor_config(a, mark))
+    link(NGX_EDITOR, NGX_ENABLED + '/pagepotter-editor')
+    write(NGX_SITE, site_config(a))
+    link(NGX_SITE, NGX_ENABLED + '/pagepotter-site')
+    reload_nginx()
+    ok('nginx serves the editor and the site')
+    return mark
+
+
+def fix_renewal(a):
+    """Certificates pagepotter didn't make (from a site it took over) are renewed the way
+    certbot first got them, which may not work any more. Get them again through pagepotter's
+    folder once, so certbot remembers that way."""
+    for d in (a['EDITOR_DOMAIN'], a['SITE_DOMAIN']):
+        conf = read(f'{LE_DIR}/renewal/{d}.conf')
+        if not conf:
+            continue
+        auth = re.search(r'^authenticator\s*=\s*(\S+)', conf, re.M)
+        if auth and auth.group(1) == 'webroot' and ACME_ROOT in conf:
+            continue
+        say(f'renewing the certificate for {d} through pagepotter, so later renewals work unattended…')
+        r = run(['certbot', 'certonly', '--webroot', '-w', ACME_ROOT, '--cert-name', d, '-d', d,
+                 '--force-renewal', '--non-interactive'], check=False, capture=True, merge=True)
+        if r.returncode == 0:
+            ok(f'{d} now renews through pagepotter')
+        else:
+            print('\n'.join(r.stdout.strip().splitlines()[-10:]), file=sys.stderr)
+            warn(f'that failed; the current certificate for {d} still works, but check before it runs out '
+                 f'("sudo pagepotter status" shows how long it has)')
+
+
+def cleanup_old_layout():
+    """Files pagepotter 0.1 used that the new layout replaces."""
+    for path in (OLD_CONFIG, OLD_LOGIN, OLD_UPDATE_CMD):
+        if os.path.lexists(P(path)):
+            remove(path)
+
+
+def apply(a, takeover=(), login=None, le_register=None, chown_ok=False):
+    """Set everything up from the answers. Returns how many checks failed."""
+    lock()
+    phpv = packages(a)
+    del CREATED[:]
+    step('Backup')
+    saved = backup()
+    try:
+        group = users_and_folders(a, chown_ok)
+        code_ready()
+        if login:
+            write_login(login[0], login[1], group)
+        else:
+            keep_login(group)
+        php_pools(a, phpv, group)
+        mark = nginx_and_certificates(a, takeover, le_register)
+        site_url = 'https://' + a['SITE_DOMAIN']
+        write(EDITOR_CONF, json.dumps({'site_root': a['SITE_ROOT'], 'site_url': site_url, 'version': version()},
+                                      indent=2) + '\n', mode=0o640, owner='root:' + group)
+        save_answers(a)
+    except Stop as e:
+        rollback(saved, phpv)
+        raise Stop(f'{e}\n   Everything is back to how it was before this run.') from None
+    except BaseException:
+        rollback(saved, phpv)
+        raise
+    cleanup_old_layout()
+    fix_renewal(a)
+    failed = checks(a, login=login, mark=mark)
+    print()
+    if failed:
+        print(f'{Y}{B}Set up, but some checks failed (see above).{N}')
+        say(f'The settings from before this run are in {saved}.')
+    else:
+        print(f'{G}{B}Done.{N}')
+    say(f'Website:  https://{a["SITE_DOMAIN"]}')
+    say(f'Editor:   https://{a["EDITOR_DOMAIN"]}')
+    say('Later:    sudo pagepotter status | update | password | setup | uninstall')
+    return failed
+
+
+# --- checks ---------------------------------------------------------------------------------
+class LocalHTTPS(http.client.HTTPSConnection):
+    """https://NAME/ as this server answers it (on 127.0.0.1), whatever DNS says."""
+
+    def __init__(self, name):
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        super().__init__(name, CHECK_PORT, timeout=15, context=context)
+
+    def connect(self):
+        sock = socket.create_connection(('127.0.0.1', self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def fetch(name, path, method='GET', body=None, headers=None):
+    """(status, headers, text), or (0, None, the error)."""
+    conn = LocalHTTPS(name)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        return r.status, r.headers, r.read().decode('utf-8', 'replace')
+    except (OSError, http.client.HTTPException) as e:
+        return 0, None, str(e)
+    finally:
+        conn.close()
+
+
+def nginx_mark():
+    m = re.search(r'# (config [0-9a-f]+)\\n', read(NGX_EDITOR))
+    return m.group(1) if m else None
+
+
+def checks(a, login=None, mark=None):
+    step('Checking it works')
+    editor, site = a['EDITOR_DOMAIN'], a['SITE_DOMAIN']
+    failed = []
+
+    def bad(text):
+        failed.append(text)
+        warn(text)
+
+    # nginx's reload returns before its new workers take over, and until they do, the old ones
+    # answer with the old settings. Wait until the editor's robots.txt shows these settings.
+    deadline = time.time() + 20
+    while True:
+        status, _, body = fetch(editor, '/robots.txt')
+        if (status == 200 and (not mark or mark in body)) or time.time() > deadline:
+            break
+        time.sleep(0.5)
+    if status == 200 and 'Disallow: /' in body and (not mark or mark in body):
+        ok('nginx serves the current settings; search engines are kept out of the editor')
+    elif status == 200:
+        bad('nginx still answers with older settings (try: sudo systemctl reload nginx)')
+    else:
+        bad(f"the editor didn't answer: {status or body}")
+    status, _, body = fetch(editor, '/?api=tree', headers={'X-Editor': '1'})
+    if status == 401:
+        ok('the editor refuses file access without logging in')
+    else:
+        bad(f'the editor without a login answered {status}, expected 401')
+    status, _, body = fetch(editor, '/')
+    if 'name="pass"' in body:
+        ok('the login page shows')
+    else:
+        bad(f"the login page didn't show: {body[:200]}")
+    status, _, _ = fetch(editor, '/assets/codemirror-5.65.18/codemirror.min.js')
+    if status == 200:
+        ok("the editor's libraries are served")
+    else:
+        bad(f"the editor's libraries answered {status}")
+    if login:
+        form = urllib.parse.urlencode({'login': '1', 'user': login[0], 'pass': login[1]})
+        status, headers, _ = fetch(editor, '/', 'POST', form, {'Content-Type': 'application/x-www-form-urlencoded'})
+        cookie = ''
+        for c in (headers.get_all('Set-Cookie') or []) if headers else []:
+            if '_login=' in c:
+                cookie = c.split(';', 1)[0]
+        _, _, body = fetch(editor, '/?api=tree', headers={'X-Editor': '1', 'Cookie': cookie}) if cookie else (0, None, '')
+        if status == 303 and cookie:
+            ok('logging in works')
+        else:
+            bad(f'logging in answered {status}, expected 303 and a cookie')
+        if '"tree"' in body:
+            ok("logged in, the editor lists the site's files")
+        else:
+            bad(f"the editor's file list failed: {body[:200]}")
+
+    status, headers, _ = fetch(site, '/')
+    if 200 <= status < 400 or status in (403, 404):
+        ok(f'the site answers ({status})')
+    else:
+        bad(f'the site answered {status}')
+    robots = headers.get('X-Robots-Tag', '') if headers else ''
+    if a['INDEXABLE'] == 'yes':
+        if robots:
+            bad('the site still tells search engines to stay away')
+        else:
+            ok('search engines may find the site')
+    elif 'noindex' in robots:
+        ok('search engines are kept out of the site')
+    else:
+        bad('the site has no noindex header')
+    if a['PHP'] == 'yes':
+        probe = f'{a["SITE_ROOT"]}/pagepotter-check-{secrets.token_hex(4)}.php'
+        owner = a['OWNER']
+        write(probe, fill(PHP_PROBE, EXTRAS=' '.join(PHP_EXTRAS)), owner=f'{owner}:{group_of(owner)}')
+        try:
+            _, _, body = fetch(site, '/' + os.path.basename(probe))
+        finally:
+            remove(probe)
+        if body.startswith(f'user={SITE_PHP_USER} basedir={a["SITE_ROOT"]}'):
+            ok(f"the site's PHP runs as {SITE_PHP_USER}, inside {a['SITE_ROOT']} only")
+        else:
+            bad(f'the PHP check gave: {body[:200]}')
+        missing = re.search(r'^missing=(.*)$', body, re.M)
+        if a['PHP_EXTRAS'] == 'yes' and missing:
+            if missing.group(1).strip():
+                bad(f"the site's PHP is missing: {missing.group(1).strip()}")
+            else:
+                ok("the site's PHP has " + ' '.join(PHP_EXTRAS))
+    for d in (editor, site):
+        days = cert_days(d)
+        if days is None:
+            bad(f"couldn't read the certificate for {d}")
+        elif days < 20:
+            bad(f"the certificate for {d} runs out in {days} days and hasn't been renewed (see 'certbot renew --dry-run')")
+        else:
+            ok(f'the certificate for {d} is good for {days} more days')
+    return len(failed)
+
+
+# --- questions ------------------------------------------------------------------------------
+def check_system(interactive):
+    step('Checking the server')
+    info = {}
+    try:
+        with open('/etc/os-release', encoding='utf-8') as f:
+            for line in f:
+                key, _, value = line.strip().partition('=')
+                info[key] = value.strip('"')
+    except OSError:
+        pass
+    os_id, os_ver = info.get('ID', ''), info.get('VERSION_ID', '')
+    if (os_id, os_ver) in SUPPORTED_OS:
+        ok(f'{os_id} {os_ver}')
+    else:
+        warn(f'this is {os_id or "an unknown system"} {os_ver}; pagepotter is tested on Ubuntu 24.04/26.04 and Debian 12/13')
+        if interactive and not ask_yn('Try anyway?', False):
+            raise Stop('stopped; nothing was changed')
+    if not shutil.which('apt-get'):
+        raise Stop('apt-get is missing; pagepotter needs a Debian or Ubuntu server')
+    mem = 0
+    try:
+        with open('/proc/meminfo', encoding='utf-8') as f:
+            mem = int(re.search(r'MemTotal:\s+(\d+)', f.read()).group(1)) // 1024
+    except (OSError, AttributeError):
+        pass
+    if mem and mem < 400:
+        warn(f'only {mem} MB of memory; things may be slow')
+    free = shutil.disk_usage('/').free // (1024 ** 3)
+    ok(f'{mem} MB memory, {free} GB free disk')
+
+
+def public_ip():
+    if ROOT:
+        return ''
+    try:
+        with urllib.request.urlopen('https://api.ipify.org', timeout=8) as r:
+            return r.read().decode().strip()
+    except (OSError, ValueError):
+        return ''
+
+
+def dns_check(a):
+    mine = set(out(['hostname', '-I']).split())
+    public = None
+    wrong = False
+    for d in (a['SITE_DOMAIN'], a['EDITOR_DOMAIN']):
+        ips = sorted({line.split()[0] for line in out(['getent', 'ahostsv4', d]).splitlines() if line.strip()})
+        if any(ip in mine for ip in ips):
+            ok(f'{d} points to this server')
+            continue
+        if public is None:   # behind NAT (some clouds) the public address isn't on any interface
+            public = public_ip()
+        if public and public in ips:
+            ok(f'{d} points to this server')
+            continue
+        here = public or ', '.join(sorted(mine)) or '?'
+        warn(f"{d} points to {', '.join(ips) or 'nothing'}, not this server ({here})")
+        wrong = True
+    if wrong:
+        say('Set the address of each name at your DNS provider, wait a few minutes, then run this again.')
+        if not ask_yn('Continue anyway (getting certificates will fail if DNS is wrong)?', False):
+            raise Stop('stopped; nothing was changed')
+
+
+def questions(a):
+    step('Questions')
+    say('Press Enter to keep the value in [brackets].')
+    while True:
+        d = ask('Domain for the website (example.com)', a['SITE_DOMAIN']).lower()
+        if valid_domain(d):
+            a['SITE_DOMAIN'] = d
+            break
+        warn("that doesn't look like a domain name")
+    while True:
+        d = ask('Domain for the editor (a different one, e.g. edit.example.com)', a['EDITOR_DOMAIN']).lower()
+        if not valid_domain(d):
+            warn("that doesn't look like a domain name")
+        elif d == a['SITE_DOMAIN']:
+            warn('the editor needs its own domain (a free subdomain from DuckDNS works)')
+        else:
+            a['EDITOR_DOMAIN'] = d
+            break
+    default_root = a['SITE_ROOT'] or '/var/www/' + a['SITE_DOMAIN']
+    while True:
+        root = ask("Folder for the website's files", default_root).rstrip('/')
+        if valid_root(root):
+            a['SITE_ROOT'] = root
+            break
+        warn(f'pick a folder of its own, like /var/www/{a["SITE_DOMAIN"]}')
+    a['PHP'] = 'yes' if ask_yn('Run PHP on the site?', a['PHP'] == 'yes') else 'no'
+    if a['PHP'] == 'yes':
+        say('Most PHP tutorials expect a few extensions that php-fpm leaves out: ' + ', '.join(PHP_EXTRAS) + '.')
+        a['PHP_EXTRAS'] = 'yes' if ask_yn('Install them?', a['PHP_EXTRAS'] != 'no') else 'no'
+    a['INDEXABLE'] = 'yes' if ask_yn('Should search engines be able to find the site?', a['INDEXABLE'] == 'yes') else 'no'
+
+    # Another nginx file already serving one of the names: pagepotter can take it over.
+    ours = [a['SITE_DOMAIN'], a['EDITOR_DOMAIN']]
+    takeover = []
+    others = others_serving(ours)
+    for path, names in others.items():   # first the ones that can't be taken over, before asking anything
+        problem = takeover_problem(path, names, ours)
+        if problem:
+            served = ', '.join(dict.fromkeys(n for n in names if n in ours))
+            raise Stop(f"nginx already serves {served} with {path}, and pagepotter can't take that file over: "
+                       f'{problem}. Take {served} out of its server_name lines (then: sudo systemctl reload nginx), '
+                       'or pick other domains.')
+    for path, names in others.items():
+        warn(f"nginx already serves {', '.join(dict.fromkeys(n for n in names if n in ours))} with {path}")
+        say('pagepotter can take it over: it switches that file off and serves the name itself.')
+        say('Anything special in that file stops working. The file is kept in')
+        say(f'{DISABLED_DIR}/ and comes back if you uninstall pagepotter.')
+        if not ask_yn('Take it over?', False):
+            raise Stop('stopped; nothing was changed')
+        takeover.append(path)
+
+    chown_ok = False
+    if os.path.isdir(P(a['SITE_ROOT'])) and owner_of(a['SITE_ROOT']) == 'root':
+        say(f"{a['SITE_ROOT']} belongs to root, and the editor must not run as root.")
+        if not ask_yn(f"Hand the folder to a new user '{DEFAULT_OWNER}' (chown -R)?", True):
+            raise Stop('stopped; give the folder to an ordinary user and run this again')
+        chown_ok = True
+    return takeover, chown_ok
+
+
+def lets_encrypt_registration(a):
+    """certbot register's options, when this server has no Let's Encrypt account yet and needs one."""
+    if all(cert_exists(d) for d in (a['SITE_DOMAIN'], a['EDITOR_DOMAIN'])) or lets_encrypt_account_exists():
+        return None
+    step("Let's Encrypt")
+    say("Certificates come from Let's Encrypt. Their terms: https://letsencrypt.org/repository/")
+    if not ask_yn("Do you agree to the Let's Encrypt Subscriber Agreement?", True):
+        raise Stop("certificates are needed for the editor's login; stopping here")
+    while True:
+        email = ask('Email for certificate expiry warnings (optional, Enter to skip)')
+        if not email or re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+            break
+        warn("that doesn't look like an email address")
+    return ['--email', email] if email else ['--register-unsafely-without-email']
+
+
+# --- commands -------------------------------------------------------------------------------
+def cmd_setup(args):
+    need_root()
+    need_terminal()
+    print(f'{B}pagepotter {version()} setup{N}')
+    check_system(interactive=True)
+    a = load_answers()
+    takeover, chown_ok = questions(a)
+    dns_check(a)
+    login = None
+    if (os.path.isfile(P(LOGIN_FILE)) or os.path.isfile(P(OLD_LOGIN))) and ask_yn('Keep the existing editor login?', True):
+        ok('keeping the existing login')
+    else:
+        step('Editor login (what the learner types to open the editor)')
+        login = ask_login()
+    le_register = lets_encrypt_registration(a)
+    print()
+    say(f'{B}Summary{N}')
+    say(f'  website:  https://{a["SITE_DOMAIN"]}  ->  {a["SITE_ROOT"]}')
+    say(f'  editor:   https://{a["EDITOR_DOMAIN"]}')
+    php = 'no' if a['PHP'] != 'yes' else ('yes, with the common extensions' if a['PHP_EXTRAS'] == 'yes' else 'yes')
+    say(f"  PHP: {php}    search engines: {'may find the site' if a['INDEXABLE'] == 'yes' else 'kept out'}")
+    for path in takeover:
+        say(f'  takes over: {path}')
+    if not ask_yn('Go ahead?', True):
+        return 0
+    return 2 if apply(a, takeover, login, le_register, chown_ok) else 0
+
+
+def ready_for_apply(a):
+    """Applying without questions only works when the answers still fit the server."""
+    setup = setup_command()
+    if not (a['SITE_DOMAIN'] and a['EDITOR_DOMAIN'] and a['SITE_ROOT']):
+        raise Stop(f'pagepotter is not set up yet. Run: {setup}')
+    if not (valid_domain(a['SITE_DOMAIN']) and valid_domain(a['EDITOR_DOMAIN']) and valid_root(a['SITE_ROOT'])):
+        raise Stop(f'{CONF_FILE} looks damaged. Run: {setup}')
+    if a['EXISTING_SITE'] == 'yes':
+        raise Stop("pagepotter now looks after the site's nginx settings too, so it needs your OK once. Run: " + setup)
+    if not os.path.isdir(P(a['SITE_ROOT'])):
+        raise Stop(f"the site folder {a['SITE_ROOT']} is missing. Run: {setup}")
+    for path in others_serving([a['SITE_DOMAIN'], a['EDITOR_DOMAIN']]):
+        raise Stop(f'nginx now also serves one of the names with {path}. Run: {setup}')
+    for d in (a['SITE_DOMAIN'], a['EDITOR_DOMAIN']):
+        if not cert_exists(d):
+            raise Stop(f'there is no certificate for {d}. Run: {setup}')
+    if not (os.path.isfile(P(LOGIN_FILE)) or os.path.isfile(P(OLD_LOGIN))):
+        raise Stop('there is no editor login yet. Run: sudo pagepotter password')
+
+
+def back_to(commit):
+    """After a failed update: the previous code again, which matches the restored settings."""
+    if git('reset', '--hard', '--quiet', commit, check=False).returncode == 0:
+        warn(f'went back to the previous version of pagepotter ({commit[:7]})')
+
+
+def cmd_apply(args):
+    need_root()
+    after = args[args.index('--after-update') + 1] if '--after-update' in args[:-1] else None
+    try:
+        a = load_answers()
+        ready_for_apply(a)
+        print(f'{B}pagepotter {version()}{N}')
+        check_system(interactive=False)
+        failed = apply(a)
+    except (Stop, KeyboardInterrupt):
+        if after:
+            back_to(after)
+        raise
+    return 2 if failed else 0
+
+
+def cmd_update(args):
+    need_root()
+    if not os.path.isdir(SRC + '/.git'):
+        raise Stop(f"{CODE_DIR} wasn't made with git, so it can't update itself. Download the new version, "
+                   'then run: sudo bash setup.sh')
+    lock()
+    step('Getting the newest pagepotter')
+    before = git('rev-parse', 'HEAD').stdout.strip()
+    r = git('pull', '--ff-only', check=False)
+    if r.returncode != 0:
+        raise Stop(f'git pull failed in {CODE_DIR}:\n{r.stdout.strip()}\n'
+                   f"(files changed by hand there? 'git -C {CODE_DIR} status' shows them)")
+    after = git('rev-parse', 'HEAD').stdout.strip()
+    if after == before:
+        ok(f'pagepotter {version()} is up to date')
+        if not sys.stdin.isatty() or not ask_yn('Reinstall it anyway (sets everything up again)?', False):
+            return 0
+        return cmd_apply([])
+    log = git('log', '--oneline', '--no-decorate', f'{before}..{after}').stdout.strip()
+    ok('updated to ' + version())
+    for line in log.splitlines():
+        say('  ' + line)
+    # The new code sets itself up; if that fails, it goes back to this version.
+    sys.stdout.flush()
+    os.execv(sys.executable, [sys.executable, '-I', SRC + '/pagepotter', 'apply', '--after-update', before])
+
+
+def cmd_password(args):
+    need_root()
+    need_terminal()
+    a = load_answers()
+    if not a['OWNER']:
+        raise Stop(f'pagepotter is not set up yet. Run: {setup_command()}')
+    step('Editor login')
+    user, password = ask_login()
+    write_login(user, password, group_of(a['OWNER']))
+
+
+def cmd_status(args):
+    need_root()
+    a = load_answers()
+    if not a['SITE_DOMAIN']:
+        raise Stop(f'pagepotter is not set up yet. Run: {setup_command()}')
+    print(f'{B}pagepotter {version()}{N}')
+    say(f'website:  https://{a["SITE_DOMAIN"]}  ->  {a["SITE_ROOT"]}')
+    say(f'editor:   https://{a["EDITOR_DOMAIN"]}  (runs as {a["OWNER"] or "?"})')
+    php = 'no' if a['PHP'] != 'yes' else ('yes, with the common extensions' if a['PHP_EXTRAS'] == 'yes' else 'yes')
+    say(f"PHP: {php}    search engines: {'may find the site' if a['INDEXABLE'] == 'yes' else 'kept out'}")
+    for r in disabled_records():
+        say(f"took over: {r['from']} (kept as {r['to']})")
+    if a['EXISTING_SITE'] == 'yes':
+        warn(f'set up by pagepotter 0.1 for a site another nginx file serves; run: {setup_command()}')
+        return 2
+    return 2 if checks(a, mark=nginx_mark()) else 0
+
+
+def cmd_uninstall(args):
+    need_root()
+    need_terminal()
+    a = load_answers()
+    editor, site = a['EDITOR_DOMAIN'], a['SITE_DOMAIN']
+    step('Removing pagepotter')
+    where = f' at https://{editor}' if editor else ''
+    if not ask_yn(f"Remove the editor{where}? The site's files stay.", False):
+        return 0
+    records = disabled_records()
+    site_back = [r['from'] for r in records if site and site in r.get('domains', [])]
+    remove_site = False
+    if os.path.lexists(P(NGX_SITE)):
+        comes_back = f' ({", ".join(site_back)} comes back)' if site_back else ''
+        remove_site = ask_yn(f"Also stop serving https://{site}{comes_back}? Its files stay in {a['SITE_ROOT']}.", False)
+    lock()
+    v = php_version()
+    del CREATED[:]
+    saved = backup()
+    released = [editor] + ([site] if remove_site else [])
+    keep = []
+    try:
+        for path in (NGX_ENABLED + '/pagepotter-editor', NGX_EDITOR):
+            remove(path)
+        for d in pool_dirs():
+            remove(d + '/pagepotter-editor.conf')
+        if remove_site:
+            for path in (NGX_ENABLED + '/pagepotter-site', NGX_SITE, NGX_SSL):
+                remove(path)
+            for d in pool_dirs():
+                remove(d + '/pagepotter-site.conf')
+        for r in records:
+            if not all(d in released for d in r.get('domains', [])):
+                keep.append(r)
+            elif os.path.lexists(P(r['from'])):
+                warn(f"{r['from']} exists again, so {r['to']} stays where it is")
+                keep.append(r)
+            else:
+                shutil.move(P(r['to']), P(r['from']))
+                CREATED.append(r['from'])
+                ok(f"switched {r['from']} back on")
+        if v:
+            reload_fpm(v)
+        reload_nginx()
+    except Stop as e:
+        rollback(saved, v)
+        raise Stop(f'{e}\n   Nothing was removed.') from None
+    for path in (EDITOR_CONF, LOGIN_FILE, STATE_DIR, EDITOR_TMP, CMD_LINK, OLD_UPDATE_CMD):
+        remove(path)
+    if remove_site:
+        for path in (SITE_TMP, RENEW_HOOK, CONF_DIR):
+            remove(path)
+        ok('the editor is removed and the site is no longer served')
+    else:
+        if keep:
+            write(DISABLED_LIST, json.dumps(keep, indent=2) + '\n')
+        else:
+            remove(DISABLED_DIR)
+        ok('the editor is removed; the site is still served (its settings stay in /etc/nginx and /etc/php)')
+    shutil.rmtree(SRC, ignore_errors=True)
+    ok(f'pagepotter itself is removed from {CODE_DIR}')
+    say("Left in place: the site's files, the Let's Encrypt certificates (certbot delete --cert-name <domain>),")
+    say(f'the users {DEFAULT_OWNER} / {SITE_PHP_USER} if pagepotter made them (userdel <name>), backups in {BACKUP_DIR},')
+    say('and nginx, PHP and certbot themselves.')
+    return 0
+
+
+COMMANDS = {'setup': cmd_setup, 'update': cmd_update, 'apply': cmd_apply, 'status': cmd_status,
+            'password': cmd_password, 'uninstall': cmd_uninstall}
+
+
+def main():
+    args = sys.argv[1:]
+    name = args[0] if args else 'help'
+    if name not in COMMANDS:
+        print(__doc__.strip())
+        return 0 if name in ('help', '-h', '--help') else 1
+    try:
+        if os.path.realpath(SRC) != os.path.realpath(P(CODE_DIR)):
+            raise Stop(f'pagepotter runs from {CODE_DIR}. Start it with: sudo bash {SRC}/setup.sh')
+        return COMMANDS[name](args[1:]) or 0
+    except Stop as e:
+        sys.stdout.flush()
+        print(f'{R}ERROR:{N} {e}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())

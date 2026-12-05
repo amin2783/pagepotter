@@ -4,6 +4,7 @@ Open the editor's address (for example `https://edit.example.com`) and log in. A
 
 ## The screen
 
+- **Top bar:** the pagepotter name (it opens the project page in a new tab), **Files** to show or hide the file list, the site's address and the open file, then **Save**, **Preview**, **Site ↗** and **Log out**.
 - **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to rename (✎) or delete (✕) it. Renaming to a path like `images/cat.png` moves it.
 - **Middle: the code.**
 - **Right: the preview** (closed at first; open it with **Preview**). It shows the page on the real site and reloads every time you save. Drag the bar between code and preview to resize. **Site ↗** opens the site in a new tab.
@@ -66,4 +67,4 @@ For `.php` files, every save also checks the code for syntax errors. A red bar s
 
 ## Logging out
 
-**Log out** in the top bar ends the login on that computer. Changing the password on the server (`sudo bash setup.sh --password`) logs out everywhere.
+**Log out** in the top bar ends the login on that computer. Changing the password on the server (`sudo pagepotter password`) logs out everywhere.

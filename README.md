@@ -9,7 +9,7 @@ A small website and an in-browser code editor on your own server, for people lea
 
 pagepotter turns a cheap VPS into a real website plus a simple editor for it. The learner opens the editor in a browser, writes HTML, CSS, JavaScript or PHP, presses Ctrl+S, and the change is live on a real domain. Nothing to install on their computer, no FTP, no build step.
 
-It is meant to stay small. The editor is one PHP file and a bundled copy of CodeMirror; setup is one bash script.
+It is meant to stay small. The editor is one PHP file and a bundled copy of CodeMirror; setup is one Python file that needs nothing beyond what certbot already installs.
 
 ## What you get
 
@@ -37,31 +37,28 @@ People starting out with web development, and the parents, teachers or mentors w
 - **Two domain names** pointing at the server: one for the site, one for the editor (for example `example.com` and `edit.example.com`). Free subdomains from [DuckDNS](https://www.duckdns.org) work fine.
 - Ports 80 and 443 open.
 
-It can share a server with other websites: it adds its own nginx files, backs up the rest first, and leaves them alone.
+It can share a server with other websites: it adds its own nginx files, backs up the rest first, and leaves them alone. If another nginx file already serves one of its domains, setup asks before taking that domain over.
 
 ## Install
 
 ```bash
-git clone https://github.com/amin2783/pagepotter.git
-cd pagepotter
-sudo bash setup.sh
+sudo git clone https://github.com/amin2783/pagepotter.git /opt/pagepotter
+sudo bash /opt/pagepotter/setup.sh
 ```
 
 Setup asks for the two domains, the folder for the site's files, whether to run PHP, whether search engines may find the site, and a username and password for the editor. Then it installs what's missing (nginx, PHP, certbot), gets the certificates, and checks that everything answers. It takes a few minutes.
 
 [docs/setup.md](docs/setup.md) lists everything it asks, does and touches.
 
-## Change things later
+## Afterwards
 
 ```bash
-sudo pagepotter-update           # get the newest version and apply it, no questions
-cd pagepotter
-sudo bash setup.sh               # change any answer (press Enter to keep the old one)
-sudo bash setup.sh --password    # new editor password; logs out every browser
-sudo bash setup.sh --uninstall   # remove pagepotter; the site's files are kept
+sudo pagepotter status      # what's set up, and whether the site and the editor answer
+sudo pagepotter update      # get the newest version and set it up again, no questions
+sudo pagepotter setup       # change an answer (press Enter to keep the others)
+sudo pagepotter password    # new editor login; logs out every browser
+sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 ```
-
-`pagepotter-update` runs `git pull` in the folder you cloned, then `setup.sh --update`, which reapplies everything with the answers from the last run.
 
 ## Documentation
 

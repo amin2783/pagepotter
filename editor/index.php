@@ -11,17 +11,20 @@
 //     last visit (see "login" below). Nothing else answers without it.
 //   - every path is checked to stay inside the site folder (no "..", no symlinks out),
 //     and the php-fpm pool's open_basedir only lets PHP touch that folder, this editor's
-//     folder and its state folder.
+//     folder, its two settings files and its state folder.
 //   - API calls need the X-Editor header, so another site can't post forms here
 //     with the browser's login cookie (custom headers need a CORS preflight).
+//   - a Content-Security-Policy: the page only runs its own scripts and only frames the site.
 //
-// Settings: setup.sh writes them to /var/lib/pagepotter/config.json (site_root, site_url)
-// and login.json. PAGEPOTTER_STATE points somewhere else, for local testing only (php-fpm
-// clears the environment, so on a server the default always applies).
+// Settings: the pagepotter command writes /etc/pagepotter/editor.json (site_root, site_url,
+// version) and /etc/pagepotter/login.json, which this editor can read but not change. What it
+// writes itself (wrong-password counts) goes to /var/lib/pagepotter. PAGEPOTTER_CONFIG and
+// PAGEPOTTER_STATE point somewhere else, for local testing only (php-fpm clears the
+// environment, so on a server the defaults always apply).
 // =============================================================================
 declare(strict_types=1);
 
-const EDITOR_VERSION = '0.1.0';
+const PROJECT_URL    = 'https://github.com/amin2783/pagepotter';   // where the pagepotter name and logo link to
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;   // bigger text files aren't opened in the editor
 const MAX_TREE_ITEMS = 5000;
 const BINARY_EXT     = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp', 'tif', 'tiff',
@@ -29,26 +32,60 @@ const BINARY_EXT     = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp
                         'pdf', 'zip', 'gz', 'tgz', '7z', 'rar', 'woff', 'woff2', 'ttf', 'otf', 'eot',
                         'exe', 'dll', 'so', 'bin', 'iso', 'psd', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
 
-$STATE  = rtrim((string)(getenv('PAGEPOTTER_STATE') ?: '/var/lib/pagepotter'), '/');
-$CONFIG = json_decode((string)@file_get_contents("$STATE/config.json"), true);
+$CONF_DIR   = rtrim((string)(getenv('PAGEPOTTER_CONFIG') ?: '/etc/pagepotter'), '/');
+$STATE      = rtrim((string)(getenv('PAGEPOTTER_STATE') ?: '/var/lib/pagepotter'), '/');
+$CONFIG     = json_decode((string)@file_get_contents("$CONF_DIR/editor.json"), true);
+$LOGIN_FILE = "$CONF_DIR/login.json";
+if (!is_array($CONFIG)) {   // pagepotter 0.1 kept both in the state folder; used until an update has finished
+    $CONFIG = json_decode((string)@file_get_contents("$STATE/config.json"), true);
+    $LOGIN_FILE = "$STATE/login.json";
+}
 if (!is_array($CONFIG) || !is_string($CONFIG['site_root'] ?? null) || !is_string($CONFIG['site_url'] ?? null)) {
     http_response_code(503);
     header('Content-Type: text/plain; charset=utf-8');
-    exit("pagepotter isn't set up yet. Run setup.sh on the server.\n");
+    exit("pagepotter isn't set up yet. Run on the server: sudo pagepotter setup\n");
 }
 $ROOT = rtrim($CONFIG['site_root'], '/');
 $SITE = rtrim($CONFIG['site_url'], '/');
 $ROOT_REAL = realpath($ROOT);
+$VERSION = is_string($CONFIG['version'] ?? null) ? $CONFIG['version'] : '';
+
+// --- branding -----------------------------------------------------------------------------
+// The pagepotter name and a small clay pot, on the login page and in the editor's top bar,
+// linking to the project. The learner's own site never shows it.
+const LOGO_SHAPES = '<rect x="6.5" y="2.5" width="11" height="3.5" rx="1.2" fill="#9a4a26"/>'
+    . '<path d="M8 6H16C16 8 19.5 9.5 19.5 14C19.5 18.5 16 21.5 12 21.5C8 21.5 4.5 18.5 4.5 14C4.5 9.5 8 8 8 6Z" fill="#c8643a"/>'
+    . '<path d="M8.2 13.2Q12 15.2 15.8 13.2" fill="none" stroke="#f6d2b5" stroke-width="1.3" stroke-linecap="round"/>';
+
+function brand_link(int $size): string
+{
+    global $VERSION;
+    $title = htmlspecialchars(trim("pagepotter $VERSION") . ': open the project page in a new tab');
+    return '<a class="pp-brand" href="' . PROJECT_URL . '" target="_blank" rel="noopener" title="' . $title . '">'
+        . '<svg class="pp-logo" width="' . $size . '" height="' . $size . '" viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+        . LOGO_SHAPES . '</svg><span>pagepotter</span></a>';
+}
+
+function favicon_href(): string
+{
+    return 'data:image/svg+xml,' . rawurlencode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' . LOGO_SHAPES . '</svg>');
+}
 
 header('X-Frame-Options: DENY');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: same-origin');
 header('Cache-Control: no-store');
+// Only this editor's own scripts run here (even if a file name or file ever slipped HTML into
+// the page), and the only page it frames is the learner's site, for the preview.
+$siteOrigin = preg_replace('#^(https?://[^/]+).*$#', '$1', $SITE);
+header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    . "img-src 'self' data:; frame-src $siteOrigin; connect-src 'self'; form-action 'self'; "
+    . "frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
 
 // --- login --------------------------------------------------------------------------------
 // A login page and a signed cookie, so a computer stays logged in. The cookie runs out
-// SESSION_DAYS after the last visit; every visit renews it. login.json (written by
-// setup.sh) holds the username, a bcrypt hash of the password and a random
+// SESSION_DAYS after the last visit; every visit renews it. login.json (written by the
+// pagepotter command) holds the username, a bcrypt hash of the password and a random
 // secret. The cookie's signature covers the password hash, so setting a new password
 // signs out every browser.
 const SESSION_DAYS = 30;
@@ -61,8 +98,8 @@ $COOKIE = $HTTPS ? '__Host-pp_login' : 'pp_login';   // __Host-: only this site,
 
 function login_config(): ?array
 {
-    global $STATE;
-    $raw = @file_get_contents("$STATE/login.json");
+    global $LOGIN_FILE;
+    $raw = @file_get_contents($LOGIN_FILE);
     $c = $raw === false ? null : json_decode($raw, true);
     $ok = is_array($c) && is_string($c['user'] ?? null) && is_string($c['hash'] ?? null)
         && is_string($c['secret'] ?? null) && strlen($c['secret']) >= 32;
@@ -136,7 +173,7 @@ $login = login_config();
 if ($login === null) {
     http_response_code(503);
     header('Content-Type: text/plain; charset=utf-8');
-    exit("The editor login isn't set up. Run setup.sh on the server.\n");
+    exit("The editor login isn't set up. Run on the server: sudo pagepotter password\n");
 }
 
 if (isset($_GET['logout'])) {
@@ -190,6 +227,8 @@ function login_page(string $error): never
     $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
     $err = $error === '' ? '' : '<p class="err" role="alert">' . htmlspecialchars($error) . '</p>';
     $days = SESSION_DAYS;
+    $brand = brand_link(22);
+    $icon = favicon_href();
     header('Content-Type: text/html; charset=utf-8');
     echo <<<HTML
 <!doctype html>
@@ -198,7 +237,8 @@ function login_page(string $error): never
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Log in · Editor · $host</title>
+<title>Log in · $host · pagepotter</title>
+<link rel="icon" href="$icon">
 <style>
 :root { --bg: #f6f7f9; --panel: #fff; --line: #dfe3e8; --text: #1d2330; --muted: #667085; --accent: #2f6fde;
         --accent-text: #fff; --err: #cf222e; --err-bg: #ffebe9; color-scheme: light; }
@@ -219,10 +259,15 @@ button { width: 100%; margin-top: 18px; font: inherit; font-weight: 600; padding
          background: var(--accent); color: var(--accent-text); cursor: pointer; }
 .err { background: var(--err-bg); color: var(--err); border-radius: 6px; padding: 8px 10px; margin: 0 0 6px; font-size: 14px; }
 .note { color: var(--muted); font-size: 13px; margin: 14px 0 0; }
+.pp-brand { display: inline-flex; align-items: center; gap: 7px; margin: 0 0 18px; color: var(--text); text-decoration: none;
+            font-weight: 700; font-size: 15px; }
+.pp-brand:hover span { text-decoration: underline; text-underline-offset: 3px; }
+.pp-logo { display: block; flex: none; }
 </style>
 </head>
 <body>
 <form method="post" action="./">
+  $brand
   <h1>Code editor</h1>
   <p class="sub">for $host</p>
   $err
@@ -656,7 +701,7 @@ function asset_version(string $kind): string
 // --- the page -----------------------------------------------------------------------------
 
 header('Content-Type: text/html; charset=utf-8');
-$config = json_encode(['site' => $SITE, 'user' => $user, 'version' => EDITOR_VERSION],
+$config = json_encode(['site' => $SITE, 'user' => $user, 'version' => $VERSION],
                       JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
 $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
 $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a long cache
@@ -667,7 +712,8 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Editor · <?= $host ?></title>
+<title><?= $host ?> · pagepotter</title>
+<link rel="icon" href="<?= favicon_href() ?>">
 <link rel="stylesheet" href="<?= $cm ?>/codemirror.min.css">
 <link rel="stylesheet" href="<?= $cm ?>/theme/material-darker.min.css">
 <link rel="stylesheet" href="<?= $cm ?>/addon/dialog/dialog.min.css">
@@ -676,8 +722,9 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
 </head>
 <body>
 <header class="bar">
+  <?= brand_link(20) ?>
   <button id="sideBtn" title="Show or hide the file list" aria-pressed="true">Files</button>
-  <span class="brand"><?= $host ?></span>
+  <span class="host"><?= $host ?></span>
   <span id="filePath" class="path">no file open</span>
   <span id="dirty" class="dirty" title="Not saved yet" hidden>●</span>
   <span class="grow"></span>
@@ -712,7 +759,9 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
       <button id="reloadBtn" title="Reload the preview">↻</button>
       <a id="popBtn" class="btn" target="_blank" rel="noopener" title="Open this page in a new tab">↗</a>
     </div>
-    <iframe id="frame" title="Page preview"></iframe>
+    <!-- sandbox without allow-top-navigation: a script on the page can't send this tab away (and lose unsaved work) -->
+    <iframe id="frame" title="Page preview" allow="fullscreen"
+            sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"></iframe>
   </section>
 </main>
 
@@ -739,7 +788,7 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
 <script src="<?= $cm ?>/addon/hint/css-hint.min.js"></script>
 <script src="<?= $cm ?>/addon/hint/javascript-hint.min.js"></script>
 <script src="assets/emmet-codemirror-1.2.4/browser.min.js"></script>
-<script>window.PP_CONFIG = <?= $config ?>;</script>
+<script type="application/json" id="pp-config"><?= $config ?></script>
 <script src="?asset=js&amp;v=<?= asset_version('js') ?>"></script>
 </body>
 </html>
@@ -780,7 +829,11 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; opaci
 code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 
 .bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); min-height: 46px; }
-.brand { font-weight: 700; }
+.pp-brand { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px 2px 0; margin-right: 2px;
+            border-right: 1px solid var(--line); color: var(--text); text-decoration: none; font-weight: 700; white-space: nowrap; }
+.pp-brand:hover span { text-decoration: underline; text-underline-offset: 3px; }
+.pp-logo { display: block; flex: none; }
+.host { font-weight: 700; }
 .path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--muted);
         overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .path.open { color: var(--text); }
@@ -851,6 +904,7 @@ li.CodeMirror-hint-active { background: var(--accent); color: var(--accent-text)
   .preview { position: absolute; z-index: 15; top: 92px; bottom: 0; right: 0; width: 100% !important; }
   .splitter { display: none !important; }
   kbd { display: none; }
+  .pp-brand span { display: none; }
 }
 EDITOR_CSS_END;
 }
@@ -859,7 +913,7 @@ function editor_js(): string
 {
     return <<<'EDITOR_JS_END'
 "use strict";
-const CONFIG = window.PP_CONFIG;
+const CONFIG = JSON.parse(document.getElementById('pp-config').textContent);
 const $ = (id) => document.getElementById(id);
 const store = {
   get(k, d) { try { const v = localStorage.getItem('pp.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
@@ -1055,7 +1109,7 @@ function updateDirty() {
   const d = isDirty();
   $('dirty').hidden = !d;
   $('saveBtn').disabled = !cur;
-  document.title = (d ? '● ' : '') + (cur ? cur.path.split('/').pop() + ' · ' : '') + 'Editor';
+  document.title = (d ? '● ' : '') + (cur ? cur.path.split('/').pop() + ' · ' : '') + 'pagepotter';
 }
 cm.on('change', updateDirty);
 
