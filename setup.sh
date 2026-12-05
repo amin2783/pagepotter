@@ -705,11 +705,14 @@ EOF
 step "Checking it works"
 fail=0
 https() { curl -sk --max-time 15 --resolve "$1:443:127.0.0.1" "${@:2}"; }
-# "systemctl reload nginx" returns before the new workers take over; wait for them.
-for _ in $(seq 1 20); do
-    code="$(https "$EDITOR_DOMAIN" -o /dev/null -w '%{http_code}' -H 'X-Editor: 1' "https://$EDITOR_DOMAIN/?api=tree")"
-    [ "$code" = 000 ] || break; sleep 0.5
+# "systemctl reload nginx" returns before the new workers take over. Until then the old
+# ones either don't know the editor's name (curl gives 000) or still answer it with an
+# older config (another editor, a password popup). Wait for the editor's own robots.txt.
+for _ in $(seq 1 30); do
+    case "$(https "$EDITOR_DOMAIN" "https://$EDITOR_DOMAIN/robots.txt")" in *"Disallow: /"*) break ;; esac
+    sleep 0.5
 done
+code="$(https "$EDITOR_DOMAIN" -o /dev/null -w '%{http_code}' -H 'X-Editor: 1' "https://$EDITOR_DOMAIN/?api=tree")"
 if [ "$code" = 401 ]; then ok "the editor refuses file access without logging in"; else warn "editor without login gave $code, expected 401"; fail=1; fi
 page="$(https "$EDITOR_DOMAIN" "https://$EDITOR_DOMAIN/")"
 case "$page" in *'name="pass"'*) ok "login page shows" ;; *) warn "login page didn't show: ${page:0:200}"; fail=1 ;; esac
