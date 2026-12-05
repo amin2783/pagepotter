@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.0 (2026-12-05)
 
 - Typing help: Plain (the editor types only what you type, like Notepad), Helpers (colours, indenting, closing tags and brackets), Full (also suggestions and Emmet; where it starts), or a custom mix, including suggestions only on Ctrl+Space. The choice is saved on the server, so it follows the learner to any computer.
 - File history: every save keeps the version it replaces (the last 20, plus one a day for a month), outside the site folder. **History** loads one into the editor; saving keeps it, Ctrl+Z goes back. A renamed file takes its history along, and a deleted one leaves it behind, so making the file again brings the versions back.
