@@ -54,10 +54,11 @@ The first time a server uses Let's Encrypt, setup also asks you to accept their 
    - The editor runs as the owner of the site folder. For a new folder that is a new system user, `pagepotter`, with no login. If an existing folder belongs to root, setup offers to hand it to `pagepotter`, because the editor must never run as root.
    - If PHP is on, the site's PHP runs as `pagepotter-site`, a second user that can read the site but not change it.
    - A new site folder gets one small `index.html` so there's something to see.
+   - The site's error logs go to `/var/log/pagepotter/` (four weeks are kept), where the editor's Errors list reads them.
 5. **The editor** is served straight from `/opt/pagepotter/editor`. Its settings (`/etc/pagepotter/editor.json`) and login (`/etc/pagepotter/login.json`) belong to root, so the editor can read them but not change them.
 6. **PHP**: two php-fpm pools, one for the editor and one for the site (if PHP is on). Each is limited to the folders it needs (`open_basedir`) and has shell functions such as `exec` disabled.
 7. **nginx and certificates**: for each domain without a certificate, it first serves plain http so Let's Encrypt can check the domain, then asks certbot for a certificate, then writes the full https site. A renewal hook reloads nginx when certbot renews a certificate.
-8. **Checks** that nginx serves the new settings, the editor asks for a login, its libraries load, logging in works, the site answers, PHP runs as the right user and has the extensions, the search-engine setting took effect, and how long each certificate has left.
+8. **Checks** that nginx serves the new settings, the editor asks for a login, its libraries load, logging in works, the site answers, PHP runs as the right user, has the extensions and writes its errors where the editor shows them, the search-engine setting took effect, and how long each certificate has left.
 
 If php-fpm, nginx or certbot fails at any point, setup restores the backup from step 3 and reloads, so other sites on the server keep working. During `pagepotter update` it also goes back to the previous version of pagepotter.
 
@@ -83,7 +84,9 @@ Say your site has been running for a while with its own nginx file. pagepotter c
 | `/etc/pagepotter/editor.json` | the site folder, the site's address and the version, for the editor |
 | `/etc/pagepotter/login.json` | the editor username, a bcrypt hash of the password, and the secret that signs the login cookie |
 | `/etc/pagepotter/disabled/` | nginx files pagepotter took over, and a list of where they came from |
-| `/var/lib/pagepotter/fails.json` | recent wrong passwords per IP address (for the lockout) |
+| `/var/lib/pagepotter/` | what the editor keeps: recent wrong passwords per IP address (`fails.json`, for the lockout), the typing-help setting (`settings.json`) and file history (`history/`) |
+| `/var/log/pagepotter/` | the site's error logs from PHP (`site-php.log`) and nginx (`site-nginx.log`), shown in the editor |
+| `/etc/logrotate.d/pagepotter` | keeps four weeks of those logs |
 | `/etc/nginx/sites-available/pagepotter-site` | the website (linked from `sites-enabled`) |
 | `/etc/nginx/sites-available/pagepotter-editor` | the editor (linked from `sites-enabled`) |
 | `/etc/nginx/snippets/pagepotter-ssl.conf` | TLS settings for both |

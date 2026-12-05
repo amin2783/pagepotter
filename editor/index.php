@@ -4,7 +4,8 @@
 // https://github.com/amin2783/pagepotter
 // =============================================================================
 // GET / shows the editor; GET|POST ?api=... is the JSON API it talks to; ?asset=css|js
-// serves the editor's own CSS and JS. The code editor libraries are in assets/.
+// serves the editor's own CSS and JS; ?download=zip sends the whole site as a .zip. The code
+// editor libraries are in assets/.
 //
 // Safety, in layers:
 //   - a login page; a signed cookie keeps the browser logged in for 30 days after the
@@ -16,21 +17,24 @@
 //     with the browser's login cookie (custom headers need a CORS preflight).
 //   - a Content-Security-Policy: the page only runs its own scripts and only frames the site.
 //
-// Settings: the pagepotter command writes /etc/pagepotter/editor.json (site_root, site_url,
-// version) and /etc/pagepotter/login.json, which this editor can read but not change. What it
-// writes itself (wrong-password counts) goes to /var/lib/pagepotter. PAGEPOTTER_CONFIG and
-// PAGEPOTTER_STATE point somewhere else, for local testing only (php-fpm clears the
-// environment, so on a server the defaults always apply).
+// Settings: the pagepotter command writes editor.json (site_root, site_url, version, state,
+// logs) and login.json in /etc/pagepotter, which this editor can read but not change. What it
+// writes itself (wrong-password counts, typing-help settings, file history) goes to its state
+// folder, /var/lib/pagepotter. The php-fpm pool can point PAGEPOTTER_CONFIG somewhere else (one
+// folder per learner); PAGEPOTTER_STATE is for local testing.
 // =============================================================================
 declare(strict_types=1);
 
 const PROJECT_URL    = 'https://github.com/amin2783/pagepotter';   // where the pagepotter name and logo link to
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;   // bigger text files aren't opened in the editor
 const MAX_TREE_ITEMS = 5000;
+const KEEP_VERSIONS  = 20;   // file history: the newest versions of each file, plus one a day for a month
 const BINARY_EXT     = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp', 'tif', 'tiff',
                         'mp3', 'wav', 'ogg', 'm4a', 'mp4', 'webm', 'mov', 'mkv', 'avi',
                         'pdf', 'zip', 'gz', 'tgz', '7z', 'rar', 'woff', 'woff2', 'ttf', 'otf', 'eot',
-                        'exe', 'dll', 'so', 'bin', 'iso', 'psd', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
+                        'exe', 'dll', 'so', 'bin', 'iso', 'psd', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+                        'db', 'sqlite', 'sqlite3'];
+const IMAGE_EXT      = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp'];
 
 $CONF_DIR   = rtrim((string)(getenv('PAGEPOTTER_CONFIG') ?: '/etc/pagepotter'), '/');
 $STATE      = rtrim((string)(getenv('PAGEPOTTER_STATE') ?: '/var/lib/pagepotter'), '/');
@@ -49,6 +53,11 @@ $ROOT = rtrim($CONFIG['site_root'], '/');
 $SITE = rtrim($CONFIG['site_url'], '/');
 $ROOT_REAL = realpath($ROOT);
 $VERSION = is_string($CONFIG['version'] ?? null) ? $CONFIG['version'] : '';
+if (!getenv('PAGEPOTTER_STATE') && is_string($CONFIG['state'] ?? null)) {
+    $STATE = rtrim($CONFIG['state'], '/');
+}
+// The site's error logs, shown in the editor's Errors drawer: {"php": "/var/log/...", ...}
+$LOGS = array_filter(is_array($CONFIG['logs'] ?? null) ? $CONFIG['logs'] : [], 'is_string');
 
 // --- branding -----------------------------------------------------------------------------
 // The pagepotter name and a small clay pot, on the login page and in the editor's top bar,
@@ -444,7 +453,11 @@ function read_file(string $rel): never
     }
     $size = (int)filesize($p);
     if (!is_text_file($p)) {
-        out(['path' => rel_of($p), 'binary' => true, 'size' => $size]);
+        $info = ['path' => rel_of($p), 'binary' => true, 'size' => $size];
+        if (in_array(ext_of($p), IMAGE_EXT, true) && ($dims = @getimagesize($p))) {
+            [$info['width'], $info['height']] = $dims;
+        }
+        out($info);
     }
     if ($size > MAX_EDIT_BYTES) {
         throw new ApiError(413, 'This file is too big to edit here (over 2 MB)');
@@ -502,8 +515,12 @@ function save(array $in): never
         throw new ApiError(413, 'Too big to save from here (over 2 MB)');
     }
     $base = $in['base'] ?? null;
-    if (empty($in['force']) && is_string($base) && sha1_file($p) !== $base) {
+    $old = (string)@file_get_contents($p);
+    if (empty($in['force']) && is_string($base) && sha1($old) !== $base) {
         throw new ApiError(409, 'This file was changed somewhere else since you opened it');
+    }
+    if ($old !== $content) {
+        keep_version(rel_of($p), $old);
     }
     write_file($p, $content);
     clearstatcache();
@@ -536,10 +553,16 @@ function rename_item(array $in): never
     if (is_dir($from) && str_starts_with($to . '/', $from . '/')) {
         throw new ApiError(400, "A folder can't be moved inside itself");
     }
+    $fromRel = rel_of($from);
     if (!@rename($from, $to)) {
         throw new ApiError(500, 'Could not rename (permissions?)');
     }
-    out(['ok' => true, 'path' => rel_of($to)]);
+    $toRel = rel_of($to);
+    foreach (is_dir($to) ? files_under($to) : [$to] as $f) {   // the history moves along
+        $rel = rel_of($f);
+        move_history($fromRel . substr($rel, strlen($toRel)), $rel);
+    }
+    out(['ok' => true, 'path' => $toRel]);
 }
 
 function remove_tree(string $path): void
@@ -575,7 +598,15 @@ function delete_item(array $in): never
         }
         out(['ok' => true]);
     }
-    remove_tree(existing($rel));
+    $target = existing($rel);
+    // Keep the last version of each text file in its history: making a file with the same
+    // name again and opening History brings it back.
+    foreach (array_slice(is_dir($target) ? files_under($target) : [$target], 0, 500) as $f) {
+        if (is_text_file($f) && (int)filesize($f) <= MAX_EDIT_BYTES) {
+            keep_version(rel_of($f), (string)@file_get_contents($f));
+        }
+    }
+    remove_tree($target);
     out(['ok' => true]);
 }
 
@@ -608,6 +639,9 @@ function upload(): never
                 if (!$overwrite || is_dir($target)) {
                     throw new ApiError(409, "$name already exists");
                 }
+                if (!is_link($target) && is_text_file($target) && (int)filesize($target) <= MAX_EDIT_BYTES) {
+                    keep_version($rel, (string)@file_get_contents($target));
+                }
             } else {
                 $target = fresh($rel);
             }
@@ -621,6 +655,323 @@ function upload(): never
         }
     }
     out(['ok' => !$errors, 'uploaded' => $done, 'errors' => $errors]);
+}
+
+/** Every file under a folder (symlinks are left alone). */
+function files_under(string $dir): array
+{
+    $files = [];
+    foreach (@scandir($dir) ?: [] as $n) {
+        $p = "$dir/$n";
+        if ($n === '.' || $n === '..' || is_link($p)) {
+            continue;
+        }
+        if (is_dir($p)) {
+            array_push($files, ...files_under($p));
+        } else {
+            $files[] = $p;
+        }
+    }
+    return $files;
+}
+
+// --- file history -------------------------------------------------------------------------
+// Every save keeps the version it replaces, in the state folder (outside the site): the newest
+// KEEP_VERSIONS of each file, plus the last one of each day for a month. Restoring loads a
+// version into the editor; saving it makes it the file again.
+
+function history_dir(string $rel): string
+{
+    global $STATE;
+    return "$STATE/history/" . sha1($rel);
+}
+
+/** The version files in a history folder, newest first. */
+function version_files(string $dir): array
+{
+    $files = glob("$dir/*.v") ?: [];
+    rsort($files);
+    return $files;
+}
+
+/** Remember $content as an earlier version of the file at $rel. Never stops a save. */
+function keep_version(string $rel, string $content): void
+{
+    if ($content === '' || strlen($content) > MAX_EDIT_BYTES) {
+        return;
+    }
+    $dir = history_dir($rel);
+    if (!is_dir($dir) && !@mkdir($dir, 0700, true)) {
+        return;
+    }
+    @file_put_contents("$dir/path", $rel);
+    $versions = version_files($dir);
+    if ($versions && @sha1_file($versions[0]) === sha1($content)) {
+        return;   // already the newest version
+    }
+    @file_put_contents($dir . '/' . sprintf('%013d', (int)(microtime(true) * 1000)) . '.v', $content);
+    prune_versions($dir);
+}
+
+function prune_versions(string $dir): void
+{
+    $days = [];
+    $monthAgo = (time() - 30 * 86400) * 1000;
+    foreach (version_files($dir) as $i => $f) {
+        $ms = (int)basename($f, '.v');
+        $day = gmdate('Y-m-d', intdiv($ms, 1000));
+        if ($i >= KEEP_VERSIONS && (isset($days[$day]) || $ms < $monthAgo)) {
+            @unlink($f);
+        }
+        $days[$day] = true;
+    }
+}
+
+function move_history(string $fromRel, string $toRel): void
+{
+    $from = history_dir($fromRel);
+    if ($fromRel === $toRel || !is_dir($from)) {
+        return;
+    }
+    $to = history_dir($toRel);
+    if (!is_dir($to) && !@rename($from, $to)) {
+        return;
+    }
+    if (is_dir($from)) {   // the new name already had a history: put them together
+        foreach (version_files($from) as $f) {
+            @rename($f, "$to/" . basename($f));
+        }
+        @unlink("$from/path");
+        @rmdir($from);
+        prune_versions($to);
+    }
+    @file_put_contents("$to/path", $toRel);
+}
+
+function history(string $rel): never
+{
+    $rel = clean_rel($rel);
+    $list = [];
+    foreach (version_files(history_dir($rel)) as $f) {
+        $list[] = ['id' => basename($f, '.v'), 'time' => (int)basename($f, '.v'), 'size' => (int)@filesize($f)];
+    }
+    out(['path' => $rel, 'versions' => $list]);
+}
+
+function get_version(string $rel, string $id): never
+{
+    if (!preg_match('/^\d{13}$/', $id)) {
+        throw new ApiError(400, 'Bad version');
+    }
+    $content = @file_get_contents(history_dir(clean_rel($rel)) . "/$id.v");
+    if ($content === false) {
+        throw new ApiError(404, 'That version is gone');
+    }
+    out(['content' => $content]);
+}
+
+// --- settings -----------------------------------------------------------------------------
+// The typing-help choice, kept on the server so it follows the learner to any computer.
+const HELPER_FLAGS = ['lineNumbers', 'colors', 'indent', 'closeTags', 'closeBrackets', 'matching', 'emmet'];
+
+function load_settings(): array
+{
+    global $STATE;
+    $s = json_decode((string)@file_get_contents("$STATE/settings.json"), true);
+    return is_array($s) ? $s : [];
+}
+
+function save_settings(array $in): never
+{
+    global $STATE;
+    $h = $in['helpers'] ?? null;
+    if (!is_array($h)) {
+        throw new ApiError(400, 'Bad settings');
+    }
+    $clean = ['preset' => in_array($h['preset'] ?? '', ['plain', 'helpers', 'full', 'custom'], true) ? $h['preset'] : 'full',
+              'suggest' => in_array($h['suggest'] ?? '', ['off', 'key', 'typing'], true) ? $h['suggest'] : 'typing'];
+    foreach (HELPER_FLAGS as $k) {
+        $clean[$k] = !empty($h[$k]);
+    }
+    $s = load_settings();
+    $s['helpers'] = $clean;
+    $tmp = "$STATE/.settings." . bin2hex(random_bytes(4)) . '.tmp';
+    if (@file_put_contents($tmp, json_encode($s, JSON_PRETTY_PRINT) . "\n") === false || !@rename($tmp, "$STATE/settings.json")) {
+        @unlink($tmp);
+        throw new ApiError(500, "Could not save the settings in $STATE");
+    }
+    out(['ok' => true]);
+}
+
+// --- the site's error logs ----------------------------------------------------------------
+// The Errors drawer shows the newest entries of the logs editor.json names: PHP's error log,
+// nginx's error log for the site, and the ones pagepotter writes itself.
+const LOG_FORMATS = [
+    // [05-Dec-2026 14:03:21 UTC] PHP Warning:  Undefined variable $x in /var/www/site/index.php on line 3
+    'php'   => '/^\[(\d{2}-\w{3}-\d{4} \d{2}:\d{2}:\d{2}(?: [\w\/+-]+)?)\] (?:PHP )?(.*)$/',
+    // 2026/12/05 14:03:21 [error] 812#812: *3 open() "/var/www/site/x" failed (13: Permission denied), client: ...
+    'nginx' => '/^(\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] (.*)$/',
+    // [2026-12-05 14:03:21] ... (pagepotter's own logs, in UTC)
+    'other' => '/^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (.*)$/',
+];
+
+/** The end of a file: about the last $bytes, starting at a whole line. */
+function log_tail(string $path, int $bytes = 65536): string
+{
+    $f = @fopen($path, 'r');
+    if (!$f) {
+        return '';
+    }
+    $size = (int)(fstat($f)['size'] ?? 0);
+    if ($size > $bytes) {
+        fseek($f, $size - $bytes);
+    }
+    $text = (string)stream_get_contents($f);
+    fclose($f);
+    if ($size > $bytes) {
+        $nl = strpos($text, "\n");
+        $text = $nl === false ? '' : substr($text, $nl + 1);
+    }
+    return $text;
+}
+
+function parse_log(string $source, string $text): array
+{
+    $re = LOG_FORMATS[$source] ?? LOG_FORMATS['other'];
+    $entries = [];
+    $skip = false;
+    foreach (explode("\n", rtrim($text, "\n")) as $line) {
+        if (!preg_match($re, $line, $m)) {
+            if ($entries && !$skip && strlen($entries[count($entries) - 1]['text']) < 4000) {
+                $entries[count($entries) - 1]['text'] .= "\n" . rtrim($line);   // the rest of a stack trace
+            }
+            continue;
+        }
+        $msg = $m[2];
+        $skip = false;
+        if ($source === 'nginx') {
+            $skip = !in_array($m[2], ['error', 'crit', 'alert', 'emerg'], true);   // not warnings and notices
+            $msg = preg_replace(['/^\d+#\d+: (\*\d+ )?/', '/, (client|server|host|referrer|upstream): ("[^"]*"|[^,]*)/'],
+                                '', $m[3]);
+        }
+        if (preg_match('/^pagepotter check [0-9a-f]+$/', $msg)) {
+            $skip = true;   // left by "sudo pagepotter status", which checks that the log works
+        }
+        $time = strtotime($source === 'php' || $source === 'nginx' ? $m[1] : $m[1] . ' UTC');
+        if (!$skip) {
+            $entries[] = ['source' => $source, 'time' => $time ?: 0, 'text' => rtrim((string)$msg)];
+        }
+    }
+    return $entries;
+}
+
+function read_logs(): never
+{
+    global $LOGS, $ROOT, $ROOT_REAL;
+    $entries = [];
+    foreach ($LOGS as $source => $path) {
+        foreach (parse_log((string)$source, log_tail($path)) as $i => $e) {
+            $e['seq'] = $i;
+            $entries[] = $e;
+        }
+    }
+    usort($entries, fn($a, $b) => [$b['time'], $b['seq']] <=> [$a['time'], $a['seq']]);
+    $entries = array_slice($entries, 0, 200);
+    $prefixes = array_unique([$ROOT_REAL . '/', $ROOT . '/']);
+    foreach ($entries as &$e) {   // site paths as the editor shows them: /index.php
+        $e['text'] = str_replace($prefixes, '/', $e['text']);
+        unset($e['seq']);
+    }
+    unset($e);
+    out(['entries' => $entries]);
+}
+
+// --- the whole site as a .zip -------------------------------------------------------------
+// Written straight to the browser, so a big site needs no temporary space on the server.
+const STORED_EXT = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'mp3', 'ogg', 'm4a', 'mp4', 'webm', 'mov', 'mkv',
+                    'zip', 'gz', 'tgz', '7z', 'rar', 'woff', 'woff2', 'pdf', 'docx', 'xlsx', 'pptx'];   // already compressed
+
+function zip_site(): never
+{
+    global $ROOT_REAL, $SITE;
+    $items = [];
+    $total = 0;
+    $walk = function (string $dir) use (&$walk, &$items, &$total): void {
+        foreach (@scandir($dir) ?: [] as $n) {
+            $p = "$dir/$n";
+            if ($n === '.' || $n === '..' || str_starts_with($n, '.~') || is_link($p)) {
+                continue;
+            }
+            if (is_dir($p)) {
+                $items[] = [$p, true];
+                $walk($p);
+            } elseif (is_file($p) && is_readable($p)) {
+                $items[] = [$p, false];
+                $total += (int)filesize($p);
+            }
+        }
+    };
+    if ($ROOT_REAL !== false) {
+        $walk($ROOT_REAL);
+    }
+    if (count($items) > 65000 || $total > 3900 * 1024 * 1024) {
+        http_response_code(413);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit("The site is too big for a .zip download from here (over 65,000 files or 3.9 GB).\n");
+    }
+    $host = preg_replace('/[^A-Za-z0-9.-]/', '', (string)parse_url($SITE, PHP_URL_HOST)) ?: 'site';
+    header('Content-Type: application/zip');
+    header('Content-Disposition: attachment; filename="' . $host . '-' . date('Y-m-d') . '.zip"');
+    while (ob_get_level()) {
+        ob_end_clean();
+    }
+    $out = fopen('php://output', 'wb');
+    $offset = 0;
+    $central = '';
+    $count = 0;
+    foreach ($items as [$path, $isDir]) {
+        $name = rel_of($path) . ($isDir ? '/' : '');
+        $t = getdate((int)@filemtime($path) ?: time());
+        $time = ($t['hours'] << 11) | ($t['minutes'] << 5) | intdiv($t['seconds'], 2);
+        $date = (max(0, $t['year'] - 1980) << 9) | ($t['mon'] << 5) | $t['mday'];
+        $method = 0;
+        $crc = 0;
+        $size = 0;
+        $data = null;   // null: copy the file as it is
+        if (!$isDir) {
+            $size = (int)filesize($path);
+            if ($size <= 8 * 1024 * 1024 && !in_array(ext_of($path), STORED_EXT, true)) {
+                $data = (string)@file_get_contents($path);
+                $size = strlen($data);
+                $crc = crc32($data);
+                $packed = gzdeflate($data, 6);
+                if ($packed !== false && strlen($packed) < $size) {
+                    [$method, $data] = [8, $packed];
+                }
+            } else {
+                $crc = (int)hexdec((string)hash_file('crc32b', $path));
+            }
+        }
+        $packedSize = $data === null ? $size : strlen($data);
+        $header = pack('VvvvvvVVVvv', 0x04034b50, 20, 0x0800, $method, $time, $date, $crc, $packedSize, $size,
+                       strlen($name), 0) . $name;
+        fwrite($out, $header);
+        if ($data !== null) {
+            fwrite($out, $data);
+        } elseif ($size > 0 && ($f = @fopen($path, 'rb'))) {
+            stream_copy_to_stream($f, $out, $size);
+            fclose($f);
+        }
+        $attrs = (($isDir ? 040755 : 0100644) << 16) | ($isDir ? 0x10 : 0);
+        $central .= pack('VvvvvvvVVVvvvvvVV', 0x02014b50, 0x0314, 20, 0x0800, $method, $time, $date, $crc,
+                         $packedSize, $size, strlen($name), 0, 0, 0, 0, $attrs, $offset) . $name;
+        $offset += strlen($header) + $packedSize;
+        $count++;
+    }
+    fwrite($out, $central);
+    fwrite($out, pack('VvvvvVVv', 0x06054b50, 0, 0, $count, $count, strlen($central), $offset, 0));
+    fclose($out);
+    exit;
 }
 
 function api(string $op): never
@@ -641,20 +992,24 @@ function api(string $op): never
             fail(400, 'Bad request body');
         }
     }
-    $writes = ['save', 'create', 'rename', 'delete', 'upload'];
+    $writes = ['save', 'create', 'rename', 'delete', 'upload', 'settings'];
     if (in_array($op, $writes, true) && !$post) {
         fail(405, 'Use POST');
     }
     try {
         match ($op) {
-            'tree'   => out(['tree' => tree()]),
-            'read'   => read_file((string)($_GET['path'] ?? '')),
-            'save'   => save($in),
-            'create' => create($in),
-            'rename' => rename_item($in),
-            'delete' => delete_item($in),
-            'upload' => upload(),
-            default  => fail(404, 'Unknown action'),
+            'tree'     => out(['tree' => tree()]),
+            'read'     => read_file((string)($_GET['path'] ?? '')),
+            'save'     => save($in),
+            'create'   => create($in),
+            'rename'   => rename_item($in),
+            'delete'   => delete_item($in),
+            'upload'   => upload(),
+            'history'  => history((string)($_GET['path'] ?? '')),
+            'version'  => get_version((string)($_GET['path'] ?? ''), (string)($_GET['id'] ?? '')),
+            'settings' => save_settings($in),
+            'log'      => read_logs(),
+            default    => fail(404, 'Unknown action'),
         };
     } catch (ApiError $e) {
         fail($e->status, $e->getMessage());
@@ -666,6 +1021,9 @@ function api(string $op): never
 
 if (isset($_GET['api'])) {
     api((string)$_GET['api']);
+}
+if (($_GET['download'] ?? '') === 'zip') {
+    zip_site();
 }
 
 // The editor's own CSS and JS live at the end of this file and are served as separate files
@@ -701,7 +1059,8 @@ function asset_version(string $kind): string
 // --- the page -----------------------------------------------------------------------------
 
 header('Content-Type: text/html; charset=utf-8');
-$config = json_encode(['site' => $SITE, 'user' => $user, 'version' => $VERSION],
+$config = json_encode(['site' => $SITE, 'user' => $user, 'version' => $VERSION, 'settings' => load_settings(),
+                       'logs' => (bool)$LOGS],
                       JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
 $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
 $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a long cache
@@ -729,6 +1088,7 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
   <span id="dirty" class="dirty" title="Not saved yet" hidden>●</span>
   <span class="grow"></span>
   <span id="status" class="status" role="status"></span>
+  <button id="historyBtn" disabled title="Earlier versions of this file" aria-expanded="false">History</button>
   <button id="saveBtn" class="primary" disabled title="Save (Ctrl+S)">Save <kbd>Ctrl+S</kbd></button>
   <button id="previewBtn" aria-pressed="false" title="Show the page next to the code">Preview</button>
   <a id="siteLink" class="btn" target="_blank" rel="noopener" title="Open the website in a new tab">Site ↗</a>
@@ -741,29 +1101,74 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
       <button id="newDirBtn" title="New folder in the selected folder">+ Folder</button>
       <button id="uploadBtn" title="Upload images or other files (or drag them onto the list)">Upload</button>
       <button id="refreshBtn" title="Reload the file list">↻</button>
+      <a id="zipBtn" class="btn" href="?download=zip" download title="Download the whole site as a .zip file">⤓ .zip</a>
       <div class="where" id="where"></div>
       <input type="file" id="uploadInput" multiple hidden>
     </div>
     <div class="tree" id="tree" role="tree"></div>
-    <div class="side-hint">Emmet: type <code>!</code> or <code>ul>li*3</code> then <kbd>Tab</kbd><br>Suggestions: <kbd>Enter</kbd> picks, <kbd>Esc</kbd> closes, <kbd>Ctrl+Space</kbd> opens</div>
+    <div class="side-hint" id="sideHint"></div>
   </aside>
-  <section class="editor-wrap">
-    <div id="editor"></div>
+  <section class="editor-wrap" id="editorWrap">
+    <div class="code-area">
+      <div id="editor"></div>
+      <div id="empty" class="empty">Pick a file on the left, or make a new one with “+ File”.</div>
+    </div>
     <div id="lintBar" class="lint" hidden></div>
-    <div id="empty" class="empty">Pick a file on the left, or make a new one with “+ File”.</div>
+    <div id="drawer" class="drawer" hidden>
+      <div class="drawer-head">
+        <strong>Errors from the site</strong><span class="muted">newest first</span>
+        <span class="grow"></span>
+        <button id="logReload" title="Look for new errors">↻</button>
+        <button id="logClear" title="Hide the errors listed now">Clear</button>
+        <button id="logClose" title="Close">✕</button>
+      </div>
+      <div class="drawer-list" id="logList"></div>
+    </div>
+    <div class="foot">
+      <button id="errBtn" class="foot-btn" aria-expanded="false" title="Errors from the site's PHP and web server">Errors <span id="errCount" class="count"></span></button>
+      <span class="grow"></span>
+      <button id="helpBtn" class="foot-btn" aria-expanded="false" title="How much the editor helps while you type">Typing help</button>
+    </div>
+    <div id="helpPanel" class="pop help-pop" hidden role="dialog" aria-label="Typing help">
+      <div class="pop-title">Typing help</div>
+      <div class="presets" id="presets">
+        <button data-preset="plain">Plain</button><button data-preset="helpers">Helpers</button><button data-preset="full">Full</button><button data-preset="custom">Custom</button>
+      </div>
+      <p class="pop-note" id="presetNote"></p>
+      <label><input type="checkbox" data-h="lineNumbers"> Line numbers</label>
+      <label><input type="checkbox" data-h="colors"> Colours for the code</label>
+      <label><input type="checkbox" data-h="indent"> Indent new lines</label>
+      <label><input type="checkbox" data-h="closeTags"> Close HTML tags</label>
+      <label><input type="checkbox" data-h="closeBrackets"> Close brackets and quotes</label>
+      <label><input type="checkbox" data-h="matching"> Highlight the matching tag or bracket</label>
+      <label><input type="checkbox" data-h="emmet"> Emmet (<code>ul>li*3</code> then <kbd>Tab</kbd>)</label>
+      <label class="sel">Suggestions
+        <select data-h="suggest"><option value="off">off</option><option value="key">on Ctrl+Space</option><option value="typing">while typing</option></select>
+      </label>
+    </div>
   </section>
   <div class="splitter" id="splitter" hidden title="Drag to resize"></div>
   <section class="preview" id="preview" hidden>
     <div class="preview-bar">
       <span class="url" id="previewUrl"></span>
+      <select id="sizeSel" title="How wide the preview is">
+        <option value="0">Fit</option><option value="390">Phone</option><option value="768">Tablet</option><option value="1280">Laptop</option>
+      </select>
       <button id="reloadBtn" title="Reload the preview">↻</button>
       <a id="popBtn" class="btn" target="_blank" rel="noopener" title="Open this page in a new tab">↗</a>
     </div>
-    <!-- sandbox without allow-top-navigation: a script on the page can't send this tab away (and lose unsaved work) -->
-    <iframe id="frame" title="Page preview" allow="fullscreen"
-            sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"></iframe>
+    <div class="frame-box" id="frameBox">
+      <!-- sandbox without allow-top-navigation: a script on the page can't send this tab away (and lose unsaved work) -->
+      <iframe id="frame" title="Page preview" allow="fullscreen"
+              sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"></iframe>
+    </div>
   </section>
 </main>
+<div id="historyPanel" class="pop history-pop" hidden role="dialog" aria-label="History">
+  <div class="pop-title" id="historyTitle">History</div>
+  <p class="pop-note">Every save keeps the version before it. Pick one to load it here, then save to keep it (or press <kbd>Ctrl+Z</kbd> to go back).</p>
+  <div class="versions" id="versions"></div>
+</div>
 
 <script src="<?= $cm ?>/codemirror.min.js"></script>
 <script src="<?= $cm ?>/mode/xml/xml.min.js"></script>
@@ -846,7 +1251,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .side { width: 250px; flex: none; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); min-height: 0; }
 .side.hidden { display: none; }
 .side-tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); }
-.side-tools button { padding: 3px 8px; font-size: 13px; }
+.side-tools button, .side-tools .btn { padding: 3px 8px; font-size: 13px; }
 .where { width: 100%; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree { flex: 1; overflow: auto; padding: 4px 0; user-select: none; }
 .tree.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
@@ -866,13 +1271,54 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .side-hint { padding: 8px 10px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }
 
 .editor-wrap { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; }
-#editor { flex: 1; min-height: 0; }
+.code-area { flex: 1; min-height: 0; position: relative; }
+#editor { height: 100%; }
 #editor .CodeMirror { height: 100%; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
 .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); background: var(--bg); text-align: center; padding: 20px; }
 .empty[hidden] { display: none; }
 .lint { padding: 6px 12px; background: var(--err-bg); color: var(--err); font-size: 13px; cursor: pointer; border-top: 1px solid var(--line); }
 .lint[hidden] { display: none; }
+.lint .hint, .entry .hint { display: block; color: var(--text); margin-top: 3px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 .cm-lint-line { background: var(--lint-line); }
+/* typing help "Colours" off: the code in one colour */
+.pp-plain span[class^="cm-"], .pp-plain span[class*=" cm-"] { color: inherit !important; font-weight: inherit !important; font-style: inherit !important; }
+
+.foot { display: flex; align-items: center; gap: 6px; padding: 2px 6px; min-height: 28px; background: var(--panel); border-top: 1px solid var(--line); }
+.foot-btn { border: 0; background: transparent; padding: 2px 8px; font-size: 12.5px; color: var(--muted); }
+.foot-btn:hover:not(:disabled), .foot-btn[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.foot-btn.has-new { color: var(--err); font-weight: 600; }
+.count:empty { display: none; }
+.drawer { height: 34%; min-height: 120px; display: flex; flex-direction: column; background: var(--panel); border-top: 1px solid var(--line); }
+.drawer[hidden] { display: none; }
+.drawer-head { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.drawer-head button { padding: 1px 8px; font-size: 12.5px; }
+.muted { color: var(--muted); }
+.drawer-list { flex: 1; overflow: auto; }
+.entry { padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.entry.go { cursor: pointer; }
+.entry.go:hover { background: var(--hover); }
+.entry .meta { font-size: 12px; color: var(--muted); display: flex; gap: 8px; align-items: center; }
+.entry .msg { margin: 2px 0 0; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.entry .empty-note, .drawer-list .empty-note { padding: 14px 10px; color: var(--muted); }
+.src { font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 4px; background: var(--hover); color: var(--text); }
+.src.php { background: #8892bf; color: #fff; } .src.nginx { background: #2da44e; color: #fff; }
+.src.python { background: #3572a5; color: #fff; } .src.packages { background: #b35900; color: #fff; }
+
+.pop { position: absolute; z-index: 40; width: 300px; padding: 10px 12px; font-size: 13px; background: var(--panel); color: var(--text);
+       border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
+.pop[hidden] { display: none; }
+.help-pop { right: 8px; bottom: 34px; }
+.history-pop { position: fixed; width: 340px; }
+.pop-title { font-weight: 700; margin-bottom: 6px; }
+.pop-note { color: var(--muted); margin: 4px 0 8px; font-size: 12.5px; }
+.pop label { display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer; }
+.pop label.sel { justify-content: space-between; }
+.pop select, .preview-bar select { font: inherit; font-size: 12.5px; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; }
+.presets { display: flex; gap: 4px; }
+.presets button { flex: 1; justify-content: center; padding: 3px 6px; font-size: 12.5px; }
+.versions { max-height: 50vh; overflow: auto; margin: 0 -6px; }
+.versions button { display: flex; width: 100%; justify-content: space-between; border: 0; background: transparent; padding: 5px 6px; font-size: 13px; }
+.versions .size { color: var(--muted); font-size: 12px; }
 
 .splitter { width: 6px; flex: none; cursor: col-resize; background: var(--line); }
 .splitter:hover, .splitter.drag { background: var(--accent); }
@@ -882,7 +1328,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .preview-bar .url { flex: 1; min-width: 0; font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted);
                     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .preview-bar button, .preview-bar .btn { padding: 2px 8px; }
-#frame { flex: 1; border: 0; width: 100%; background: #fff; }
+.frame-box { flex: 1; position: relative; overflow: hidden; background: var(--bg); }
+#frame { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; background: #fff; transform-origin: 0 0; }
+.frame-box.sized #frame { box-shadow: 0 0 0 1px var(--line), 0 4px 16px rgba(0,0,0,.15); }
 .layout.dragging iframe { pointer-events: none; }
 
 .CodeMirror .emmet-abbreviation { text-decoration: underline 1px dotted; text-underline-offset: 3px; }
@@ -905,6 +1353,8 @@ li.CodeMirror-hint-active { background: var(--accent); color: var(--accent-text)
   .splitter { display: none !important; }
   kbd { display: none; }
   .pp-brand span { display: none; }
+  .help-pop { left: 8px; right: 8px; width: auto; }
+  .history-pop { left: 8px !important; right: 8px; width: auto; }
 }
 EDITOR_CSS_END;
 }
@@ -975,6 +1425,29 @@ function dotClass(p, dir) {
   return ['css', 'js', 'php'].includes(e) ? e : '';
 }
 
+// ---- typing help --------------------------------------------------------------------------
+// How much the editor does on its own. Beginners often learn best when it does nothing (Plain);
+// the choice is saved on the server, so it follows the learner to any computer.
+const PRESETS = {
+  plain:   { lineNumbers: true, colors: false, indent: false, closeTags: false, closeBrackets: false, matching: false, suggest: 'off', emmet: false },
+  helpers: { lineNumbers: true, colors: true, indent: true, closeTags: true, closeBrackets: true, matching: true, suggest: 'off', emmet: false },
+  full:    { lineNumbers: true, colors: true, indent: true, closeTags: true, closeBrackets: true, matching: true, suggest: 'typing', emmet: true },
+};
+const PRESET_NAMES = { plain: 'Plain', helpers: 'Helpers', full: 'Full', custom: 'Custom' };
+const PRESET_NOTES = {
+  plain: 'Like Notepad: the editor types only what you type. Good for learning the tags by heart.',
+  helpers: 'Colours, indenting, and closing tags and brackets for you.',
+  full: 'Everything: also suggestions while you type, and Emmet.',
+  custom: 'Your own mix of the switches below.',
+};
+function helpersFrom(saved) {
+  const preset = saved && PRESET_NAMES[saved.preset] ? saved.preset : 'full';
+  const h = { preset, ...(PRESETS[preset] || PRESETS.full) };
+  if (preset === 'custom') for (const k of Object.keys(PRESETS.full)) if (saved[k] !== undefined) h[k] = saved[k];
+  return h;
+}
+let helpers = helpersFrom(CONFIG.settings && CONFIG.settings.helpers);
+
 // ---- editor -------------------------------------------------------------------------------
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const cm = CodeMirror($('editor'), {
@@ -984,23 +1457,64 @@ const cm = CodeMirror($('editor'), {
   readOnly: 'nocursor',
   emmet: { mark: true, preview: true, markTagPairs: true, autoRenameTags: true },
   extraKeys: {
-    'Tab': tabKey, 'Shift-Tab': 'indentLess',
-    'Esc': 'emmetResetAbbreviation', 'Enter': 'emmetInsertLineBreak',
+    'Tab': tabKey, 'Shift-Tab': 'indentLess', 'Enter': enterKey,
+    'Esc': (ed) => helpers.emmet ? ed.execCommand('emmetResetAbbreviation') : CodeMirror.Pass,
     'Ctrl-S': () => save(), 'Cmd-S': () => save(),
     'Ctrl-/': 'toggleComment', 'Cmd-/': 'toggleComment',
-    'Ctrl-Space': (ed) => openHints(ed),
+    'Ctrl-Space': (ed) => helpers.suggest === 'off' ? CodeMirror.Pass : openHints(ed),
   },
 });
 dark.addEventListener('change', (e) => cm.setOption('theme', e.matches ? 'material-darker' : 'default'));
+
+function applyHelpers() {
+  const h = helpers;
+  cm.setOption('lineNumbers', h.lineNumbers);
+  cm.setOption('smartIndent', h.indent);
+  cm.setOption('electricChars', h.indent);
+  cm.setOption('autoCloseTags', h.closeTags);
+  cm.setOption('autoCloseBrackets', h.closeBrackets);
+  cm.setOption('matchBrackets', h.matching);
+  cm.setOption('emmet', { mark: h.emmet, preview: h.emmet, markTagPairs: h.matching, autoRenameTags: h.matching && h.closeTags });
+  cm.getWrapperElement().classList.toggle('pp-plain', !h.colors);
+  if (h.suggest === 'off' && cm.state.completionActive) cm.closeHint();
+  $('helpBtn').textContent = 'Typing help: ' + PRESET_NAMES[h.preset];
+  for (const b of document.querySelectorAll('#presets button')) b.setAttribute('aria-pressed', String(b.dataset.preset === h.preset));
+  $('presetNote').textContent = PRESET_NOTES[h.preset];
+  for (const el of document.querySelectorAll('#helpPanel [data-h]')) {
+    if (el.type === 'checkbox') el.checked = !!h[el.dataset.h]; else el.value = h[el.dataset.h];
+  }
+  const tips = [];
+  if (h.emmet) tips.push('Emmet: type <code>!</code> or <code>ul>li*3</code> then <kbd>Tab</kbd>');
+  if (h.suggest === 'typing') tips.push('Suggestions: <kbd>Enter</kbd> picks, <kbd>Esc</kbd> closes, <kbd>Ctrl+Space</kbd> opens');
+  if (h.suggest === 'key') tips.push('Suggestions: <kbd>Ctrl+Space</kbd> opens, <kbd>Enter</kbd> picks');
+  tips.push('<kbd>Ctrl+S</kbd> saves, <kbd>Ctrl+F</kbd> searches');
+  $('sideHint').innerHTML = tips.join('<br>');
+}
+let helpersTimer = 0;
+function setHelpers(h) {
+  helpers = h;
+  applyHelpers();
+  clearTimeout(helpersTimer);
+  helpersTimer = setTimeout(() => {
+    api('settings', { helpers }).catch((e) => setStatus('Typing help not saved: ' + e.message, 'err'));
+  }, 400);
+}
 
 function softTab(ed) {
   if (ed.somethingSelected()) return ed.execCommand('indentMore');
   ed.replaceSelection(' '.repeat(ed.getOption('indentUnit')), 'end', '+input');
 }
+// Enter: a bare new line when "Indent new lines" is off. Otherwise Emmet's line break, which
+// also opens <div>|</div> up into three lines, and falls back to CodeMirror's indenting one.
+function enterKey(ed) {
+  if (!helpers.indent) return ed.replaceSelection('\n', 'end', '+input');
+  return ed.execCommand('emmetInsertLineBreak');
+}
 // Tab: expand an Emmet abbreviation if there is one, else indent. Emmet doesn't know PHP files,
 // so there it runs only in the HTML parts, not inside PHP code blocks.
 function tabKey(ed) {
   if (ed.somethingSelected()) return ed.execCommand('indentMore');
+  if (!helpers.emmet) return softTab(ed);
   if (cur && ext(cur.path) === 'php') {
     if (ed.getModeAt(ed.getCursor()).name === 'xml') {
       const gen = ed.changeGeneration();
@@ -1087,7 +1601,7 @@ function openHints(ed) {
 }
 
 cm.on('inputRead', (ed, change) => {
-  if (ed.state.completionActive || change.origin !== '+input') return;
+  if (helpers.suggest !== 'typing' || ed.state.completionActive || change.origin !== '+input') return;
   const typed = change.text.join('\n');
   if (typed.length !== 1) return;                      // a key press, not a paste
   const inner = innerModeName(ed);
@@ -1109,6 +1623,7 @@ function updateDirty() {
   const d = isDirty();
   $('dirty').hidden = !d;
   $('saveBtn').disabled = !cur;
+  $('historyBtn').disabled = !cur;
   document.title = (d ? '● ' : '') + (cur ? cur.path.split('/').pop() + ' · ' : '') + 'pagepotter';
 }
 cm.on('change', updateDirty);
@@ -1124,8 +1639,40 @@ function showLint(lint) {
   lintMark = cm.addLineClass(line, 'background', 'cm-lint-line');
   const bar = $('lintBar');
   bar.textContent = 'PHP error on line ' + lint.line + ': ' + lint.message + '  (click to jump there)';
+  const hint = hintFor(lint.message);
+  if (hint) { const h = document.createElement('span'); h.className = 'hint'; h.textContent = 'Hint: ' + hint; bar.append(h); }
   bar.onclick = () => { cm.focus(); cm.setCursor({ line, ch: 0 }); cm.scrollIntoView({ line, ch: 0 }, 80); };
   bar.hidden = false;
+}
+
+// ---- plain-English hints for the PHP errors beginners meet most -------------------------
+const HINTS = [
+  [/unexpected end of file/i, 'PHP got to the end of the file while something was still open: a { without its }, a quote that never closes, or a missing ; near the end.'],
+  [/Unclosed '[{([]'/, 'A bracket that opens here never closes. Count the { ( [ and their } ) ].'],
+  [/Unmatched '[})\]]'/, 'A closing bracket has no opening one before it.'],
+  [/syntax error, unexpected/i, 'PHP found something it didn\'t expect here. Most often the line before is missing a ; at its end, or a quote or bracket isn\'t closed.'],
+  [/Undefined variable \$(\w+)/, (m) => '$' + m[1] + ' is used before it has a value. Check the spelling (PHP cares about upper and lower case), or give it a value first.'],
+  [/Undefined (array key|index)/, 'The array has no item with that name. For $_GET and $_POST it means the form or link didn\'t send it (when the page first opens, nothing has been sent yet): check with isset() first.'],
+  [/Call to undefined function ([\w\\]+)\(\)/, (m) => 'PHP doesn\'t know a function called ' + m[1] + '(). Check the spelling, or define it before calling it.'],
+  [/Call to a member function (\w+)\(\) on (null|bool|false)/, (m) => 'What comes before ->' + m[1] + '() is ' + m[2] + ', not an object: whatever should have made it failed (a database connection or query, for example).'],
+  [/Class "?([\w\\]+)"? not found/, (m) => 'PHP doesn\'t know the class ' + m[1] + '. Check the spelling, or include the file that defines it.'],
+  [/Undefined constant "?(\w+)"?/, (m) => m[1] + ' has no $ and no quotes, so PHP takes it for a constant. Text needs quotes; a variable needs a $.'],
+  [/[Ff]ailed to open stream: No such file or directory/, 'The file isn\'t where the code looks for it. Paths count from the page that was opened; __DIR__ . \'/file.php\' always works.'],
+  [/^open\(\) .*Permission denied/, 'The web server may not read this file. Files copied in some other way than the editor (SFTP, say) can have the wrong permissions: chmod 644 for files, 755 for folders.'],
+  [/Permission denied/, 'The site\'s PHP may read the site\'s files, but not change them.'],
+  [/headers already sent/, 'header(), setcookie() and session_start() must come before anything is sent to the page, even a space or an empty line before <?php.'],
+  [/Allowed memory size of \d+ bytes exhausted/, 'The script used too much memory, usually a loop that never stops or a huge array.'],
+  [/Maximum execution time of \d+ seconds? exceeded/, 'The script ran too long, usually a loop that never stops.'],
+  [/Array to string conversion/, 'An array was used where text is expected (echo $list, say). Show it with print_r($list), or join it with implode(\', \', $list).'],
+  [/Division by zero/, 'A number was divided by 0.'],
+  [/open_basedir restriction in effect/, 'The site\'s PHP can only open files inside the site\'s folder.'],
+];
+function hintFor(text) {
+  for (const [re, hint] of HINTS) {
+    const m = re.exec(text);
+    if (m) return typeof hint === 'function' ? hint(m) : hint;
+  }
+  return '';
 }
 
 async function openFile(path, { quiet = false } = {}) {
@@ -1139,9 +1686,11 @@ async function openFile(path, { quiet = false } = {}) {
   catch (e) { if (!quiet) setStatus(e.message, 'err'); return; }
   if (r.binary) {
     previewGo(r.path); showPreview(true);
-    setStatus(r.path + ' is not a text file, so it is shown in the preview', 'warn');
+    if (r.width) setStatus(r.path.split('/').pop() + ': ' + r.width + ' × ' + r.height + ' pixels, ' + niceSize(r.size), 'ok');
+    else setStatus(r.path + ' is not a text file, so it is shown in the preview', 'warn');
     return;
   }
+  closePops();
   clearLint();
   cur = { path: r.path, hash: r.hash };
   cm.setOption('readOnly', false);
@@ -1158,7 +1707,7 @@ async function openFile(path, { quiet = false } = {}) {
 }
 
 function closeFile() {
-  cur = null; clearLint();
+  cur = null; clearLint(); closePops();
   cm.swapDoc(CodeMirror.Doc('', 'text/plain')); cm.setOption('readOnly', 'nocursor');
   $('empty').hidden = false;
   $('filePath').textContent = 'no file open'; $('filePath').classList.remove('open');
@@ -1227,6 +1776,17 @@ function renderTree() {
       const name = document.createElement('span'); name.className = 'name'; name.textContent = it.name;
       name.title = '/' + it.path;
       const acts = document.createElement('span'); acts.className = 'acts';
+      if (!it.dir) {
+        const cp = document.createElement('button'); cp.textContent = '⧉'; cp.title = 'Copy its path, for a link or a src';
+        cp.onclick = (e) => { e.stopPropagation(); copyText(linkTo(it.path), 'the path'); };
+        acts.append(cp);
+        if (isImage(it.path)) {
+          const tag = document.createElement('button'); tag.textContent = '<img>'; tag.title = 'Copy an <img> tag for this picture';
+          tag.onclick = (e) => { e.stopPropagation(); copyText('<img src="' + linkTo(it.path) + '" alt="">', 'an <img> tag'); };
+          acts.append(tag);
+        }
+        name.title = '/' + it.path + ' (' + niceSize(it.size || 0) + ')';
+      }
       const ren = document.createElement('button'); ren.textContent = '✎'; ren.title = 'Rename or move';
       ren.onclick = (e) => { e.stopPropagation(); renameItem(it); };
       const del = document.createElement('button'); del.textContent = '✕'; del.title = 'Delete';
@@ -1286,9 +1846,10 @@ async function renameItem(it) {
 
 async function deleteItem(it) {
   const count = (items) => items.reduce((n, x) => n + 1 + (x.dir ? count(x.children) : 0), 0);
-  const msg = it.dir
-    ? 'Delete the folder /' + it.path + ' and everything in it (' + count(it.children) + ' items)?\n\nThis can\'t be undone.'
-    : 'Delete /' + it.path + '?\n\nThis can\'t be undone.';
+  const msg = (it.dir
+    ? 'Delete the folder /' + it.path + ' and everything in it (' + count(it.children) + ' items)?'
+    : 'Delete /' + it.path + '?')
+    + '\n\nThe history of text files is kept: to get one back, make a new file with the same name and open History.';
   if (!confirm(msg)) return;
   try {
     await api('delete', { path: it.path });
@@ -1321,6 +1882,151 @@ async function uploadFiles(fileList) {
     if (r.errors.length) setStatus('Uploaded ' + r.uploaded.length + '. Problems: ' + r.errors.join('; '), 'err');
     else setStatus('Uploaded ' + r.uploaded.length + ' file(s) to /' + cwd, 'ok');
   } catch (e) { setStatus('Upload failed: ' + e.message, 'err'); }
+}
+
+// ---- small helpers ------------------------------------------------------------------------
+const isImage = (p) => ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'ico', 'bmp'].includes(ext(p));
+const niceSize = (n) => n < 1024 ? n + ' bytes' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+function niceTime(ms) {
+  const d = new Date(ms), now = new Date();
+  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const ago = Math.round((day(now) - day(d)) / 86400000);
+  if (ago === 0) return 'Today ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const t = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (ago === 1) return 'Yesterday ' + t;
+  return d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }) + ' ' + t;
+}
+// How the open file points at another one: images/cat.png from index.html, ../images/cat.png
+// from a page inside a folder. With no file open: /images/cat.png, which works from any page.
+function linkTo(target) {
+  if (!cur) return '/' + target;
+  const from = cur.path.split('/').slice(0, -1), to = target.split('/');
+  let i = 0;
+  while (i < from.length && i < to.length - 1 && from[i] === to[i]) i++;
+  return '../'.repeat(from.length - i) + to.slice(i).join('/');
+}
+async function copyText(text, what) {
+  try { await navigator.clipboard.writeText(text); setStatus('Copied ' + what + ': ' + text, 'ok'); }
+  catch { prompt('Copy ' + what + ' with Ctrl+C:', text); }
+}
+
+// ---- pop-up panels ------------------------------------------------------------------------
+function closePops() {
+  for (const p of document.querySelectorAll('.pop')) p.hidden = true;
+  for (const b of [$('helpBtn'), $('historyBtn')]) b.setAttribute('aria-expanded', 'false');
+}
+function togglePop(pop, btn) {
+  const opening = pop.hidden;
+  closePops();
+  if (opening) { pop.hidden = false; btn.setAttribute('aria-expanded', 'true'); }
+  return opening;
+}
+function placeBelow(pop, btn) {
+  const r = btn.getBoundingClientRect();
+  pop.style.top = (r.bottom + 6) + 'px';
+  pop.style.left = Math.max(8, Math.min(innerWidth - pop.offsetWidth - 8, r.right - pop.offsetWidth)) + 'px';
+}
+document.addEventListener('mousedown', (e) => { if (!e.target.closest('.pop, #helpBtn, #historyBtn')) closePops(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePops(); });
+
+// ---- history ------------------------------------------------------------------------------
+async function showHistory() {
+  if (!cur || !togglePop($('historyPanel'), $('historyBtn'))) return;
+  const file = cur, box = $('versions');
+  $('historyTitle').textContent = 'History of /' + file.path;
+  box.textContent = 'Loading…';
+  placeBelow($('historyPanel'), $('historyBtn'));
+  let r;
+  try { r = await api('history', null, { path: file.path }); }
+  catch (e) { box.textContent = e.message; return; }
+  box.textContent = '';
+  if (!r.versions.length) {
+    box.innerHTML = '<p class="pop-note">No earlier versions yet. From now on, every save keeps one.</p>';
+  }
+  for (const v of r.versions) {
+    const b = document.createElement('button');
+    const when = document.createElement('span'); when.textContent = niceTime(v.time);
+    const size = document.createElement('span'); size.className = 'size'; size.textContent = niceSize(v.size);
+    b.append(when, size);
+    b.title = 'Load this version into the editor';
+    b.onclick = () => loadVersion(file, v);
+    box.append(b);
+  }
+  placeBelow($('historyPanel'), $('historyBtn'));
+}
+async function loadVersion(file, v) {
+  let r;
+  try { r = await api('version', null, { path: file.path, id: v.id }); }
+  catch (e) { setStatus(e.message, 'err'); return; }
+  if (cur !== file) return;
+  closePops();
+  // One ordinary change, so Ctrl+Z goes back to what was there.
+  cm.replaceRange(r.content, CodeMirror.Pos(cm.firstLine(), 0), CodeMirror.Pos(cm.lastLine()), 'restore');
+  cm.focus();
+  setStatus('Loaded the version from ' + niceTime(v.time) + '. Save to keep it, or press Ctrl+Z to go back.', 'warn', true);
+}
+
+// ---- errors drawer ------------------------------------------------------------------------
+// The newest entries of the site's error logs (PHP, the web server, ...), with a hint for the
+// common ones. A count of new ones shows on the Errors button after the preview loads.
+const SOURCE_NAMES = { php: 'PHP', nginx: 'web server', python: 'Python', packages: 'packages' };
+let logEntries = [], logBusy = false, logTimer = 0;
+let logSeen = store.get('logSeen', 0), logCleared = store.get('logCleared', 0);
+async function loadLog() {
+  if (!CONFIG.logs || logBusy) return;
+  logBusy = true;
+  let r = null;
+  try { r = await api('log'); } catch {}
+  logBusy = false;
+  if (!r) return;
+  logEntries = r.entries.filter((e) => e.time > logCleared);
+  renderLog();
+}
+function renderLog() {
+  const open = !$('drawer').hidden;
+  const fresh = logEntries.filter((e) => e.time > logSeen).length;
+  if (open && logEntries.length && logEntries[0].time > logSeen) { logSeen = logEntries[0].time; store.set('logSeen', logSeen); }
+  $('errCount').textContent = !open && fresh ? fresh + ' new' : '';
+  $('errBtn').classList.toggle('has-new', !open && fresh > 0);
+  if (!open) return;
+  const list = $('logList');
+  list.textContent = '';
+  if (!logEntries.length) {
+    list.innerHTML = '<div class="empty-note">No errors. When PHP or the web server reports a problem with the site, it shows up here.</div>';
+  }
+  for (const e of logEntries) list.append(logEntry(e));
+}
+function logEntry(e) {
+  const div = document.createElement('div'); div.className = 'entry';
+  const meta = document.createElement('div'); meta.className = 'meta';
+  const src = document.createElement('span'); src.className = 'src ' + e.source; src.textContent = SOURCE_NAMES[e.source] || e.source;
+  const when = document.createElement('span'); when.textContent = e.time ? niceTime(e.time * 1000) : '';
+  meta.append(src, when);
+  const msg = document.createElement('div'); msg.className = 'msg'; msg.textContent = e.text.replace(/: {2,}/, ': ');
+  div.append(meta, msg);
+  const hint = hintFor(e.text);
+  if (hint) { const h = document.createElement('div'); h.className = 'hint'; h.textContent = 'Hint: ' + hint; div.append(h); }
+  const at = /(\/[^\s"':,()]+\.\w+)"?(?:, line | on line |:)(\d+)/.exec(e.text);
+  if (at && exists(at[1].slice(1))) {
+    div.classList.add('go');
+    div.title = 'Open ' + at[1] + ' at line ' + at[2];
+    div.onclick = () => openAt(at[1].slice(1), +at[2]);
+  }
+  return div;
+}
+async function openAt(path, line) {
+  await openFile(path);
+  if (!cur || cur.path !== path) return;
+  const l = Math.max(0, Math.min(cm.lineCount() - 1, line - 1));
+  cm.focus(); cm.setCursor({ line: l, ch: 0 }); cm.scrollIntoView({ line: l, ch: 0 }, 80);
+}
+function toggleDrawer() {
+  const open = $('drawer').hidden;
+  $('drawer').hidden = !open;
+  $('errBtn').setAttribute('aria-expanded', String(open));
+  renderLog();
+  if (open) loadLog();
+  setTimeout(() => cm.refresh(), 0);
 }
 
 // ---- preview ------------------------------------------------------------------------------
@@ -1362,7 +2068,23 @@ $('frame').addEventListener('load', () => {
     const href = $('frame').contentWindow.location.href;
     if (href && href !== 'about:blank') { $('previewUrl').textContent = href.replace(/^https?:\/\//, ''); $('popBtn').href = href; }
   } catch {}
+  clearTimeout(logTimer);
+  logTimer = setTimeout(loadLog, 300);   // the page has run: any new errors?
 });
+
+// The preview at a phone's, a tablet's or a laptop's width, scaled down when the pane is narrower.
+function layoutFrame() {
+  const w = +$('sizeSel').value, box = $('frameBox'), f = $('frame');
+  box.classList.toggle('sized', w > 0);
+  if (!w) { f.style.width = f.style.height = '100%'; f.style.left = f.style.transform = ''; return; }
+  if (!box.clientWidth) return;   // hidden
+  const s = Math.min(1, box.clientWidth / w);
+  f.style.width = w + 'px';
+  f.style.height = (box.clientHeight / s) + 'px';
+  f.style.left = s < 1 ? '0' : ((box.clientWidth - w) / 2) + 'px';
+  f.style.transform = s < 1 ? 'scale(' + s + ')' : '';
+  $('sizeSel').title = 'How wide the preview is' + (s < 1 ? ' (shown at ' + Math.round(s * 100) + '%)' : '');
+}
 
 // drag the bar between code and preview
 (() => {
@@ -1386,6 +2108,30 @@ $('frame').addEventListener('load', () => {
 
 // ---- wiring -------------------------------------------------------------------------------
 $('siteLink').href = CONFIG.site + '/';
+applyHelpers();
+$('helpBtn').onclick = () => togglePop($('helpPanel'), $('helpBtn'));
+document.querySelectorAll('#presets button').forEach((b) => {
+  b.onclick = () => setHelpers(b.dataset.preset === 'custom' ? { ...helpers, preset: 'custom' }
+                                                            : { preset: b.dataset.preset, ...PRESETS[b.dataset.preset] });
+});
+document.querySelectorAll('#helpPanel [data-h]').forEach((el) => {
+  el.onchange = () => setHelpers({ ...helpers, preset: 'custom', [el.dataset.h]: el.type === 'checkbox' ? el.checked : el.value });
+});
+$('historyBtn').onclick = showHistory;
+$('errBtn').hidden = !CONFIG.logs;
+$('errBtn').onclick = toggleDrawer;
+$('logClose').onclick = toggleDrawer;
+$('logReload').onclick = loadLog;
+$('logClear').onclick = () => {
+  if (logEntries.length) logCleared = Math.max(logCleared, logEntries[0].time);
+  store.set('logCleared', logCleared);
+  logEntries = [];
+  renderLog();
+};
+addEventListener('focus', loadLog);
+$('sizeSel').value = String(store.get('previewSize', 0));
+$('sizeSel').onchange = () => { store.set('previewSize', +$('sizeSel').value); layoutFrame(); };
+new ResizeObserver(layoutFrame).observe($('frameBox'));
 $('saveBtn').onclick = () => save();
 $('previewBtn').onclick = () => showPreview($('preview').hidden);
 $('reloadBtn').onclick = reloadPreview;
@@ -1411,6 +2157,7 @@ if (matchMedia('(max-width: 760px)').matches) { $('side').classList.add('hidden'
 
 (async () => {
   await loadTree();
+  loadLog();
   const last = store.get('last', null);
   const first = (last && exists(last)) ? last : ['index.html', 'index.php', 'index.htm'].find(exists);
   if (first) {

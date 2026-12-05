@@ -49,7 +49,11 @@ EDITOR_CONF = CONF_DIR + '/editor.json'     # what the editor needs to know (rea
 LOGIN_FILE = CONF_DIR + '/login.json'       # editor username, password hash, cookie secret
 DISABLED_DIR = CONF_DIR + '/disabled'       # nginx files pagepotter took over, kept for uninstall
 DISABLED_LIST = DISABLED_DIR + '/list.json'
-STATE_DIR = '/var/lib/pagepotter'           # what the editor writes (wrong-password counts)
+STATE_DIR = '/var/lib/pagepotter'           # what the editor writes (logins, settings, file history)
+LOG_DIR = '/var/log/pagepotter'             # the site's error logs, which the editor shows
+SITE_PHP_LOG = LOG_DIR + '/site-php.log'
+SITE_NGINX_LOG = LOG_DIR + '/site-nginx.log'
+LOGROTATE = '/etc/logrotate.d/pagepotter'
 BACKUP_DIR = '/var/backups/pagepotter'
 KEEP_BACKUPS = 20
 ACME_ROOT = '/var/www/pagepotter-acme'
@@ -179,6 +183,16 @@ def read(path):
         with open(P(path), encoding='utf-8') as f:
             return f.read()
     except (OSError, UnicodeDecodeError):
+        return ''
+
+
+def tail(path, size=65536):
+    """The end of a file (a log), as text."""
+    try:
+        with open(P(path), 'rb') as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - size))
+            return f.read().decode('utf-8', 'replace')
+    except OSError:
         return ''
 
 
@@ -493,6 +507,8 @@ server {
     root {{SITE_ROOT}};
     index {{INDEX}};
     client_max_body_size 50m;
+    # The site's errors go where the editor's Errors list can show them.
+    error_log {{LOG}};
 
     # Browsers check for a newer copy every time, so a saved change shows on reload.
     add_header Cache-Control "no-cache" always;
@@ -608,9 +624,23 @@ php_admin_value[post_max_size] = 50M
 php_admin_value[memory_limit] = 64M
 php_admin_value[max_execution_time] = 30
 php_admin_flag[allow_url_include] = off
-; show mistakes on the page while learning (32767 = E_ALL)
+; show mistakes on the page while learning (32767 = E_ALL), and keep them for the editor's Errors list
 php_flag[display_errors] = on
 php_value[error_reporting] = 32767
+php_admin_flag[log_errors] = on
+php_admin_value[error_log] = {{LOG}}
+'''
+
+LOGROTATE_CONF = HEADER + '''# The site's error logs, which the editor shows: a month of them.
+{{LOG_DIR}}/*.log {
+    weekly
+    rotate 4
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
 '''
 
 FIRST_PAGE = '''<!doctype html>
@@ -633,7 +663,8 @@ echo json_encode(["user" => $u, "hash" => password_hash($p, PASSWORD_DEFAULT),
 PHP_PROBE = r'''<?php
 $u = function_exists("posix_geteuid") ? (posix_getpwuid(posix_geteuid())["name"] ?? "?") : "?";
 echo "user=$u basedir=" . ini_get("open_basedir"), "\n";
-echo "missing=", implode(",", array_filter(explode(" ", "{{EXTRAS}}"), fn($e) => !extension_loaded($e)));
+echo "missing=", implode(",", array_filter(explode(" ", "{{EXTRAS}}"), fn($e) => !extension_loaded($e))), "\n";
+error_log("pagepotter check {{TOKEN}}");
 '''
 
 
@@ -645,7 +676,7 @@ def site_config(a):
     php = a['PHP'] == 'yes'
     return HEADER + fill(HTTP_SERVER, DOMAIN=a['SITE_DOMAIN'], ACME=ACME_ROOT) + fill(
         SITE_SERVER, DOMAIN=a['SITE_DOMAIN'], TLS=tls_lines(a['SITE_DOMAIN']), SITE_ROOT=a['SITE_ROOT'],
-        INDEX='index.php index.html index.htm' if php else 'index.html index.htm',
+        INDEX='index.php index.html index.htm' if php else 'index.html index.htm', LOG=SITE_NGINX_LOG,
         NOINDEX='' if a['INDEXABLE'] == 'yes' else NOINDEX,
         PHP=fill(SITE_PHP, SOCK=SITE_SOCK) if php else '')
 
@@ -726,8 +757,22 @@ def users_and_folders(a, chown_ok):
         mkdir(SITE_TMP, 0o700, f'{SITE_PHP_USER}:{SITE_PHP_USER}')
     mkdir(ACME_ROOT)
     mkdir(CONF_DIR)
+    # The site's error logs: written by its PHP and by nginx, read by the editor's group.
+    mkdir(LOG_DIR)
+    log_file(SITE_NGINX_LOG, f'root:{group}')
+    if a['PHP'] == 'yes':
+        log_file(SITE_PHP_LOG, f'{SITE_PHP_USER}:{group}')
+    write(LOGROTATE, fill(LOGROTATE_CONF, LOG_DIR=LOG_DIR))
     a['OWNER'] = owner
     return group
+
+
+def log_file(path, owner):
+    """A log file only its writer and the editor's group can read (what's in it stays)."""
+    with open(P(path), 'a', encoding='utf-8'):
+        pass
+    os.chmod(P(path), 0o640)
+    chown(path, owner)
 
 
 def code_ready():
@@ -791,14 +836,15 @@ def php_pools(a, v, group):
             os.unlink(f)
             if d != pool_dir:
                 other_versions.add(d.split('/')[3])
-    basedir = ':'.join([a['SITE_ROOT'], CODE_DIR + '/editor', EDITOR_CONF, LOGIN_FILE, STATE_DIR, EDITOR_TMP])
+    basedir = ':'.join([a['SITE_ROOT'], CODE_DIR + '/editor', EDITOR_CONF, LOGIN_FILE, STATE_DIR, EDITOR_TMP,
+                        SITE_PHP_LOG, SITE_NGINX_LOG])
     write(pool_dir + '/pagepotter-editor.conf', fill(
         EDITOR_POOL, OWNER=a['OWNER'], GROUP=group, SOCK=EDITOR_SOCK, BASEDIR=basedir, TMP=EDITOR_TMP,
         DISABLED=DISABLED_FUNCS))
     if a['PHP'] == 'yes':
         write(pool_dir + '/pagepotter-site.conf', fill(
             SITE_POOL, DOMAIN=a['SITE_DOMAIN'], USER=SITE_PHP_USER, SOCK=SITE_SOCK, SITE_ROOT=a['SITE_ROOT'],
-            TMP=SITE_TMP, DISABLED=DISABLED_FUNCS))
+            TMP=SITE_TMP, DISABLED=DISABLED_FUNCS, LOG=SITE_PHP_LOG))
     reload_fpm(v)
     for other in sorted(other_versions):   # pagepotter's pools used to be there (PHP was upgraded)
         run(['systemctl', 'reload', f'php{other}-fpm'], check=False)
@@ -907,9 +953,11 @@ def apply(a, takeover=(), login=None, le_register=None, chown_ok=False):
             keep_login(group)
         php_pools(a, phpv, group)
         mark = nginx_and_certificates(a, takeover, le_register)
-        site_url = 'https://' + a['SITE_DOMAIN']
-        write(EDITOR_CONF, json.dumps({'site_root': a['SITE_ROOT'], 'site_url': site_url, 'version': version()},
-                                      indent=2) + '\n', mode=0o640, owner='root:' + group)
+        logs = {'php': SITE_PHP_LOG} if a['PHP'] == 'yes' else {}
+        logs['nginx'] = SITE_NGINX_LOG
+        editor_conf = {'site_root': a['SITE_ROOT'], 'site_url': 'https://' + a['SITE_DOMAIN'], 'version': version(),
+                       'state': STATE_DIR, 'logs': logs}
+        write(EDITOR_CONF, json.dumps(editor_conf, indent=2) + '\n', mode=0o640, owner='root:' + group)
         save_answers(a)
     except Stop as e:
         rollback(saved, phpv)
@@ -1036,9 +1084,10 @@ def checks(a, login=None, mark=None):
     else:
         bad('the site has no noindex header')
     if a['PHP'] == 'yes':
-        probe = f'{a["SITE_ROOT"]}/pagepotter-check-{secrets.token_hex(4)}.php'
+        token = secrets.token_hex(4)
+        probe = f'{a["SITE_ROOT"]}/pagepotter-check-{token}.php'
         owner = a['OWNER']
-        write(probe, fill(PHP_PROBE, EXTRAS=' '.join(PHP_EXTRAS)), owner=f'{owner}:{group_of(owner)}')
+        write(probe, fill(PHP_PROBE, EXTRAS=' '.join(PHP_EXTRAS), TOKEN=token), owner=f'{owner}:{group_of(owner)}')
         try:
             _, _, body = fetch(site, '/' + os.path.basename(probe))
         finally:
@@ -1047,6 +1096,10 @@ def checks(a, login=None, mark=None):
             ok(f"the site's PHP runs as {SITE_PHP_USER}, inside {a['SITE_ROOT']} only")
         else:
             bad(f'the PHP check gave: {body[:200]}')
+        if f'pagepotter check {token}' in tail(SITE_PHP_LOG):
+            ok("the site's PHP errors reach the editor's Errors list")
+        else:
+            bad(f"the site's PHP didn't write its errors to {SITE_PHP_LOG}")
         missing = re.search(r'^missing=(.*)$', body, re.M)
         if a['PHP_EXTRAS'] == 'yes' and missing:
             if missing.group(1).strip():
@@ -1382,7 +1435,7 @@ def cmd_uninstall(args):
     for path in (EDITOR_CONF, LOGIN_FILE, STATE_DIR, EDITOR_TMP, CMD_LINK, OLD_UPDATE_CMD):
         remove(path)
     if remove_site:
-        for path in (SITE_TMP, RENEW_HOOK, CONF_DIR):
+        for path in (SITE_TMP, RENEW_HOOK, CONF_DIR, LOG_DIR, LOGROTATE):
             remove(path)
         ok('the editor is removed and the site is no longer served')
     else:

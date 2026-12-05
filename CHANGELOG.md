@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Typing help: Plain (the editor types only what you type, like Notepad), Helpers (colours, indenting, closing tags and brackets), Full (also suggestions and Emmet; where it starts), or a custom mix, including suggestions only on Ctrl+Space. The choice is saved on the server, so it follows the learner to any computer.
+- File history: every save keeps the version it replaces (the last 20, plus one a day for a month), outside the site folder. **History** loads one into the editor; saving keeps it, Ctrl+Z goes back. A renamed file takes its history along, and a deleted one leaves it behind, so making the file again brings the versions back.
+- Errors: the site's PHP errors and nginx's errors for the site go to `/var/log/pagepotter/` (four weeks are kept), and the editor lists them under **Errors**, newest first, with a count of new ones after the preview reloads. An error that names a file and line opens it there. The most common PHP errors come with a hint in plain English, here and in the PHP check on save.
+- The file list copies a file's path (counted from the open file) or a ready `<img>` tag for a picture. Opening a picture shows its size in pixels.
+- The preview can show the page at a phone's, a tablet's or a laptop's width, made smaller when the pane is narrower.
+- **⤓ .zip** downloads the whole site, written straight to the browser (no temporary copy on the server).
+- The checks also make sure the site's PHP errors reach the editor's list.
+
 ## v0.2.0 (2026-12-05)
 
 Servers set up with 0.1 move over by themselves: in the old clone, run `git pull` and then `sudo bash setup.sh` once (see "Moving from pagepotter 0.1" in docs/setup.md).
@@ -15,6 +25,19 @@ Servers set up with 0.1 move over by themselves: in the old clone, run `git pull
 - `pagepotter` exits with 2 when it finished but some checks failed. Only the newest 20 config backups are kept.
 - The editor shows the pagepotter name and a small clay pot in its top bar and on the login page, linking to the project page (in a new tab, so unsaved work stays put). The browser tab has the pot as its icon and ends in "pagepotter". The learner's site shows none of this.
 - Setup asks whether to install the PHP extensions most tutorials use (`mbstring`, `gd`, `curl`, `xml`, `zip`, `sqlite3`), default yes, and checks that the site's PHP has them. Installs from 0.1 get the question on the next `sudo pagepotter setup`; `pagepotter update` doesn't install them on its own.
+
+### Known issues and limitations
+
+- Not yet installed on a real server: tested in a sandbox with stand-ins for nginx, php-fpm, certbot and systemd, and in a headless browser.
+- `pagepotter update` follows the main branch, not releases, so it can bring changes that aren't released yet.
+- The editor and the site's PHP run in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox.
+- One learner per server.
+- The editor always helps the same amount (suggestions, Emmet, closing tags); there is no way to type plainly.
+- No file history: a bad save can only be undone with the editor's undo, and only until the page is reloaded.
+- PHP errors only show on the page itself, so a blank page or a 500 gives no clue in the editor.
+- No private place for a SQLite database, no Python, no packages from `composer.json` or `requirements.txt`, and no MariaDB.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login, no two-factor login, and no backups of the site's files.
 
 ## v0.1.0 (2026-12-05)
 

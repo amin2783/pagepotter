@@ -20,8 +20,12 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Code
   - [Emmet](https://emmet.io): type `ul>li*3`, press Tab
   - autocomplete for HTML, CSS, JavaScript and PHP, with the things beginners use first at the top
   - Ctrl+S saves in place and warns if the file was changed somewhere else in the meantime
-  - a PHP syntax check on every save that highlights the line with the mistake
-  - a preview of the page next to the code, reloaded on every save
+  - a PHP syntax check on every save that highlights the line with the mistake, with a hint in plain English
+  - **typing help** from Plain (nothing happens on its own, like Notepad) to Full (suggestions and Emmet)
+  - **history**: every save keeps the version it replaces, and one click brings it back
+  - **errors**: what the site's PHP and web server report, with hints for the common mistakes
+  - a preview of the page next to the code, reloaded on every save, at full, phone, tablet or laptop width
+  - copy a file's path or an `<img>` tag from the file list, and download the whole site as a `.zip`
   - a login page that keeps a computer logged in for 30 days after its last visit
 - **HTTPS** for both, from Let's Encrypt, renewed automatically.
 - **Isolation**: the learner's PHP runs as its own user and can only see the site's folder. The editor can't touch anything outside it either.
