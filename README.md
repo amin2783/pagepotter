@@ -13,7 +13,7 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Code
 
 ## What you get
 
-- **The site** at `https://example.com`, served by nginx, with PHP if you want it.
+- **The site** at `https://example.com`, served by nginx, with PHP if you want it (plus the extensions most tutorials use, such as `mbstring`, `gd` and SQLite).
 - **The editor** at `https://edit.example.com`:
   - a file list with new file, new folder, rename/move, delete and upload (or drag files onto it)
   - syntax highlighting, auto-closing tags and brackets, search with Ctrl+F
@@ -54,12 +54,14 @@ Setup asks for the two domains, the folder for the site's files, whether to run 
 ## Change things later
 
 ```bash
+sudo pagepotter-update           # get the newest version and apply it, no questions
 cd pagepotter
-git pull                         # get the newest version
 sudo bash setup.sh               # change any answer (press Enter to keep the old one)
 sudo bash setup.sh --password    # new editor password; logs out every browser
 sudo bash setup.sh --uninstall   # remove pagepotter; the site's files are kept
 ```
+
+`pagepotter-update` runs `git pull` in the folder you cloned, then `setup.sh --update`, which reapplies everything with the answers from the last run.
 
 ## Documentation
 
