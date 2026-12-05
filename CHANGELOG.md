@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 (2026-12-05)
 
 Servers set up with 0.1 move over by themselves: in the old clone, run `git pull` and then `sudo bash setup.sh` once (see "Moving from pagepotter 0.1" in docs/setup.md).
 
