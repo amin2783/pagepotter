@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.0 (2026-12-05)
 
 - Moving and copying files: drag files and folders onto a folder to move them (hold Ctrl, or Option on a Mac, to copy), or right-click for New file, New folder, Upload here, Cut, Copy, Paste, Duplicate, Rename, Copy path, Open on the site, Download, Download as .zip and Delete. Ctrl+click and Shift+click select several. In the file list, Ctrl+C, Ctrl+X, Ctrl+V, Delete and F2 work too. A copy whose name is taken gets "copy" added; a move never replaces anything.
 - Files copied on the computer, or a screenshot, can be pasted into the file list to upload them, and files dragged in from the computer land in the folder they're dropped on.
