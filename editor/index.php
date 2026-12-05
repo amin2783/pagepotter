@@ -660,6 +660,65 @@ function upload(): never
     out(['ok' => !$errors, 'uploaded' => $done, 'errors' => $errors]);
 }
 
+// --- copying -------------------------------------------------------------------------------
+/** A free path for $name in $dir: the name itself, else "name copy.ext", "name copy 2.ext", ... */
+function free_name(string $dir, string $name): string
+{
+    $taken = fn($n) => file_exists("$dir/$n") || is_link("$dir/$n");
+    if (!$taken($name)) {
+        return "$dir/$name";
+    }
+    $dot = strrpos($name, '.');
+    [$base, $ext] = $dot > 0 ? [substr($name, 0, $dot), substr($name, $dot)] : [$name, ''];
+    for ($i = 1; $i < 1000; $i++) {
+        $try = $base . ' copy' . ($i > 1 ? " $i" : '') . $ext;
+        if (!$taken($try)) {
+            return "$dir/$try";
+        }
+    }
+    throw new ApiError(409, "No free name for a copy of $name");
+}
+
+function copy_tree(string $from, string $to, int &$count): void
+{
+    if (++$count > MAX_TREE_ITEMS) {
+        throw new ApiError(413, 'Too many files to copy at once');
+    }
+    if (is_dir($from)) {
+        if (!@mkdir($to, 0755)) {
+            throw new ApiError(500, 'Could not make /' . rel_of($to) . ' (permissions?)');
+        }
+        foreach (@scandir($from) ?: [] as $n) {
+            if ($n !== '.' && $n !== '..' && !is_link("$from/$n") && !str_starts_with($n, '.~')) {
+                copy_tree("$from/$n", "$to/$n", $count);
+            }
+        }
+        return;
+    }
+    if (!@copy($from, $to)) {
+        throw new ApiError(500, 'Could not copy /' . rel_of($from) . ' (permissions?)');
+    }
+    @chmod($to, (fileperms($from) & 0777) ?: 0644);
+}
+
+/** Copy a file or folder into a folder; a name that's taken gets " copy" added. */
+function copy_item(array $in): never
+{
+    $from = existing((string)($in['from'] ?? ''));
+    $dirRel = clean_rel((string)($in['dir'] ?? ''));
+    $dir = existing($dirRel);
+    if (!is_dir($dir)) {
+        throw new ApiError(400, "/$dirRel is not a folder");
+    }
+    if (rel_of($from) === '' || (is_dir($from) && str_starts_with($dir . '/', $from . '/'))) {
+        throw new ApiError(400, "A folder can't be copied into itself");
+    }
+    $to = free_name($dir, basename($from));
+    $count = 0;
+    copy_tree($from, $to, $count);
+    out(['ok' => true, 'path' => rel_of($to)]);
+}
+
 /** Every file under a folder (symlinks are left alone). */
 function files_under(string $dir): array
 {
@@ -951,9 +1010,44 @@ function db_view(string $rel, string $sql): never
 const STORED_EXT = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'mp3', 'ogg', 'm4a', 'mp4', 'webm', 'mov', 'mkv',
                     'zip', 'gz', 'tgz', '7z', 'rar', 'woff', 'woff2', 'pdf', 'docx', 'xlsx', 'pptx'];   // already compressed
 
-function zip_site(): never
+/** One file as a download (also the ones in private/, which the site doesn't serve). */
+function download_file(string $path): never
+{
+    $name = basename($path);
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="' . preg_replace('/[^\x20-\x7e]|["\\\\]/', '_', $name)
+        . "\"; filename*=UTF-8''" . rawurlencode($name));
+    header('Content-Length: ' . (int)filesize($path));
+    while (ob_get_level()) {
+        ob_end_clean();
+    }
+    readfile($path);
+    exit;
+}
+
+function download(string $kind, string $rel): never
+{
+    try {
+        $path = existing($rel);
+        if ($kind === 'file' && is_file($path)) {
+            download_file($path);
+        }
+        if ($kind === 'zip' && is_dir($path)) {
+            zip_site($path);
+        }
+        throw new ApiError(400, $kind === 'zip' ? 'That is not a folder' : 'That is not a file');
+    } catch (ApiError $e) {
+        http_response_code($e->status);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit($e->getMessage() . "\n");
+    }
+}
+
+/** A folder (the whole site by default) as a .zip. */
+function zip_site(?string $base = null): never
 {
     global $ROOT_REAL, $SITE;
+    $base ??= $ROOT_REAL;
     $items = [];
     $total = 0;
     $walk = function (string $dir) use (&$walk, &$items, &$total): void {
@@ -971,17 +1065,18 @@ function zip_site(): never
             }
         }
     };
-    if ($ROOT_REAL !== false) {
-        $walk($ROOT_REAL);
+    if ($base !== false) {
+        $walk($base);
     }
     if (count($items) > 65000 || $total > 3900 * 1024 * 1024) {
         http_response_code(413);
         header('Content-Type: text/plain; charset=utf-8');
-        exit("The site is too big for a .zip download from here (over 65,000 files or 3.9 GB).\n");
+        exit("That is too big for a .zip download from here (over 65,000 files or 3.9 GB).\n");
     }
-    $host = preg_replace('/[^A-Za-z0-9.-]/', '', (string)parse_url($SITE, PHP_URL_HOST)) ?: 'site';
+    $name = $base === $ROOT_REAL ? (string)parse_url($SITE, PHP_URL_HOST) : basename($base);
+    $name = preg_replace('/[^A-Za-z0-9._-]/', '', $name) ?: 'site';
     header('Content-Type: application/zip');
-    header('Content-Disposition: attachment; filename="' . $host . '-' . date('Y-m-d') . '.zip"');
+    header('Content-Disposition: attachment; filename="' . $name . '-' . date('Y-m-d') . '.zip"');
     while (ob_get_level()) {
         ob_end_clean();
     }
@@ -990,7 +1085,7 @@ function zip_site(): never
     $central = '';
     $count = 0;
     foreach ($items as [$path, $isDir]) {
-        $name = rel_of($path) . ($isDir ? '/' : '');
+        $name = ltrim(substr($path, strlen((string)$base)), '/') . ($isDir ? '/' : '');
         $t = getdate((int)@filemtime($path) ?: time());
         $time = ($t['hours'] << 11) | ($t['minutes'] << 5) | intdiv($t['seconds'], 2);
         $date = (max(0, $t['year'] - 1980) << 9) | ($t['mon'] << 5) | $t['mday'];
@@ -1052,7 +1147,7 @@ function api(string $op): never
             fail(400, 'Bad request body');
         }
     }
-    $writes = ['save', 'create', 'rename', 'delete', 'upload', 'settings'];
+    $writes = ['save', 'create', 'rename', 'copy', 'delete', 'upload', 'settings'];
     if (in_array($op, $writes, true) && !$post) {
         fail(405, 'Use POST');
     }
@@ -1065,6 +1160,7 @@ function api(string $op): never
             'rename'   => rename_item($in),
             'delete'   => delete_item($in),
             'upload'   => upload(),
+            'copy'     => copy_item($in),
             'history'  => history((string)($_GET['path'] ?? '')),
             'version'  => get_version((string)($_GET['path'] ?? ''), (string)($_GET['id'] ?? '')),
             'settings' => save_settings($in),
@@ -1083,8 +1179,8 @@ function api(string $op): never
 if (isset($_GET['api'])) {
     api((string)$_GET['api']);
 }
-if (($_GET['download'] ?? '') === 'zip') {
-    zip_site();
+if (isset($_GET['download'])) {
+    download((string)$_GET['download'], (string)($_GET['path'] ?? ''));
 }
 
 // The editor's own CSS and JS live at the end of this file and are served as separate files
@@ -1231,6 +1327,11 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
     </div>
   </section>
 </main>
+<div id="menu" class="pop menu" hidden role="menu"></div>
+<div id="quickOpen" class="pop quick" hidden role="dialog" aria-label="Go to file">
+  <input id="qoInput" spellcheck="false" autocomplete="off" placeholder="Go to file: type part of its name" aria-label="File name">
+  <div id="qoList" class="qo-list"></div>
+</div>
 <div id="historyPanel" class="pop history-pop" hidden role="dialog" aria-label="History">
   <div class="pop-title" id="historyTitle">History</div>
   <p class="pop-note">Every save keeps the version before it. Pick one to load it here, then save to keep it (or press <kbd>Ctrl+Z</kbd> to go back).</p>
@@ -1259,6 +1360,11 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
 <script src="<?= $cm ?>/addon/hint/html-hint.min.js"></script>
 <script src="<?= $cm ?>/addon/hint/css-hint.min.js"></script>
 <script src="<?= $cm ?>/addon/hint/javascript-hint.min.js"></script>
+<script src="<?= $cm ?>/addon/fold/xml-fold.min.js"></script>
+<script src="<?= $cm ?>/addon/fold/foldcode.min.js"></script>
+<script src="<?= $cm ?>/addon/fold/brace-fold.min.js"></script>
+<script src="<?= $cm ?>/addon/search/match-highlighter.min.js"></script>
+<script src="<?= $cm ?>/keymap/sublime.min.js"></script>
 <script src="assets/emmet-codemirror-1.2.4/browser.min.js"></script>
 <script type="application/json" id="pp-config"><?= $config ?></script>
 <script src="?asset=js&amp;v=<?= asset_version('js') ?>"></script>
@@ -1321,7 +1427,26 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .side-tools button, .side-tools .btn { padding: 3px 8px; font-size: 13px; }
 .where { width: 100%; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree { flex: 1; overflow: auto; padding: 4px 0; user-select: none; }
-.tree.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.tree:focus { outline: none; }
+.row.sel { background: var(--mark); }
+.row.active, .row.active.sel { background: var(--active); }
+.row.cut { opacity: .45; }
+.tree-note { padding: 1px 12px 7px 0; font-size: 12px; line-height: 1.4; color: var(--muted); cursor: default; }
+.row.drop { background: var(--active); box-shadow: inset 0 0 0 2px var(--accent); }
+.menu { position: fixed; width: auto; min-width: 210px; padding: 4px; }
+.menu-item { display: flex; width: 100%; justify-content: space-between; gap: 24px; border: 0; background: transparent;
+             padding: 5px 10px; font-size: 13px; border-radius: 4px; }
+.menu-item:hover, .menu-item:focus { background: var(--hover); outline: none; }
+.menu-item kbd { color: var(--muted); }
+.menu-sep { height: 1px; background: var(--line); margin: 4px 2px; }
+.quick { position: fixed; top: 56px; left: 50%; transform: translateX(-50%); width: min(560px, calc(100vw - 32px)); padding: 6px; }
+.quick input { width: 100%; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; }
+.quick input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.qo-list { max-height: 50vh; overflow: auto; margin-top: 6px; color: var(--muted); font-size: 13px; }
+.qo-item { display: flex; width: 100%; gap: 10px; align-items: baseline; border: 0; background: transparent; padding: 4px 8px;
+           border-radius: 4px; font-size: 13px; color: var(--text); }
+.qo-item.on { background: var(--active); }
+.qo-item .muted { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row { display: flex; align-items: center; gap: 6px; height: 26px; padding-right: 6px; cursor: pointer; font-size: 13.5px; white-space: nowrap; }
 .row:hover { background: var(--hover); }
 .row.active { background: var(--active); }
@@ -1422,6 +1547,13 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .CodeMirror .emmet-abbreviation-preview .CodeMirror { height: auto; background: transparent; }
 .CodeMirror .emmet-error { color: var(--err); }
 .CodeMirror .emmet-tag-pair, .CodeMirror .emmet-open-tag, .CodeMirror .emmet-close-tag { background: var(--mark); border-radius: 2px; }
+.CodeMirror .emmet-panel { position: absolute; left: 0; right: 0; bottom: 0; z-index: 12; padding: 6px 8px; background: var(--panel);
+                           border-top: 1px solid var(--line); box-shadow: 0 -4px 12px rgba(0,0,0,.12); }
+.CodeMirror .emmet-panel input { width: 100%; font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text);
+                                 background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+.CodeMirror .emmet-panel .emmet-error, .CodeMirror .emmet-panel-error { color: var(--err); font-size: 12px; }
+.cm-matchhighlight { background: var(--mark); border-radius: 2px; }
+.CodeMirror-foldmarker { color: var(--accent); background: var(--hover); border-radius: 3px; padding: 0 4px; cursor: pointer; font-family: system-ui, sans-serif; }
 
 .CodeMirror-hints { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 3px; z-index: 30;
        box-shadow: 0 6px 18px rgba(0,0,0,.25); font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 15em; }
@@ -1516,6 +1648,7 @@ const PRESETS = {
   helpers: { lineNumbers: true, colors: true, indent: true, closeTags: true, closeBrackets: true, matching: true, suggest: 'off', emmet: false },
   full:    { lineNumbers: true, colors: true, indent: true, closeTags: true, closeBrackets: true, matching: true, suggest: 'typing', emmet: true },
 };
+const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 const PRESET_NAMES = { plain: 'Plain', helpers: 'Helpers', full: 'Full', custom: 'Custom' };
 const PRESET_NOTES = {
   plain: 'Like Notepad: the editor types only what you type. Good for learning the tags by heart.',
@@ -1531,21 +1664,120 @@ function helpersFrom(saved) {
 }
 let helpers = helpersFrom(CONFIG.settings && CONFIG.settings.helpers);
 
+// ---- keys ---------------------------------------------------------------------------------
+// Besides the basics, the keys people know from VS Code: several cursors (Alt+click, Ctrl+D,
+// Ctrl+Alt+Up/Down), moving and copying whole lines, folding, and Emmet's actions. The editor
+// doesn't show them anywhere, so beginners aren't swamped; docs/editor.md lists them.
+function runEmmet(ed, command) {
+  try { return ed.execCommand(command); } catch { return CodeMirror.Pass; }
+}
+function emmetKey(command) { return (ed) => runEmmet(ed, command); }
+const inMarkup = (ed) => ['xml', 'css'].includes(ed.getModeAt(ed.getCursor()).name);   // HTML (also in PHP files), CSS
+const selectionsOf = (ed) => JSON.stringify(ed.listSelections());
+function escKey(ed) {
+  if (ed.listSelections().length > 1) return ed.execCommand('singleSelection');
+  return helpers.emmet ? runEmmet(ed, 'emmetResetAbbreviation') : CodeMirror.Pass;
+}
+function copyLineUp(ed) {   // the lines are copied, and the cursor stays on the upper copy
+  const sels = ed.listSelections().slice().sort((a, b) => CodeMirror.cmpPos(a.from(), b.from()));
+  const after = [];
+  let added = 0;
+  ed.operation(() => {
+    for (const r of sels) {
+      const from = r.from().line + added, to = r.to().line + added;
+      ed.replaceRange('\n' + ed.getRange(CodeMirror.Pos(from, 0), CodeMirror.Pos(to)), CodeMirror.Pos(to), null, '+duplicate');
+      after.push({ anchor: CodeMirror.Pos(r.anchor.line + added, r.anchor.ch), head: CodeMirror.Pos(r.head.line + added, r.head.ch) });
+      added += to - from + 1;
+    }
+    ed.setSelections(after);
+  });
+}
+function stepNumber(command) {   // Emmet's +1/-1 on the number at the cursor; elsewhere the key does what it did
+  return (ed) => {
+    const gen = ed.changeGeneration();
+    runEmmet(ed, command);
+    return ed.isClean(gen) ? CodeMirror.Pass : undefined;
+  };
+}
+function matchingPair(ed) {   // the other end of a tag in HTML, of a bracket elsewhere
+  const before = selectionsOf(ed);
+  if (inMarkup(ed)) runEmmet(ed, 'emmetGoToTagPair');
+  if (selectionsOf(ed) === before) ed.execCommand('goToBracket');
+}
+function growSelection(ed) {
+  const before = selectionsOf(ed);
+  if (inMarkup(ed)) runEmmet(ed, 'emmetBalance');
+  if (selectionsOf(ed) === before) ed.execCommand('selectBetweenBrackets');
+}
+function shrinkSelection(ed) {
+  const before = selectionsOf(ed);
+  if (inMarkup(ed)) runEmmet(ed, 'emmetBalanceInward');
+  if (selectionsOf(ed) === before) ed.execCommand('undoSelection');
+}
+function blockComment(ed) {
+  if (inMarkup(ed)) return runEmmet(ed, 'emmetToggleComment');
+  ed.operation(() => {
+    for (const r of ed.listSelections()) if (!ed.uncomment(r.from(), r.to())) ed.blockComment(r.from(), r.to());
+  });
+}
+function toggleWrap(ed) {
+  ed.setOption('lineWrapping', !ed.getOption('lineWrapping'));
+  store.set('wrap', ed.getOption('lineWrapping'));
+}
+// Like VS Code: Alt+click adds a cursor (Ctrl+click too, Cmd+click on a Mac); Shift+Alt+drag selects a box.
+function mouseKeys(ed, repeat, e) {
+  const box = e.altKey && e.shiftKey;
+  return { unit: box ? 'rectangle' : repeat === 'double' ? 'word' : repeat === 'triple' ? 'line' : 'char',
+           addNew: !box && (e.altKey || (mac ? e.metaKey : e.ctrlKey)), extend: e.shiftKey && !box };
+}
+const KEYS = {
+  'Tab': tabKey, 'Shift-Tab': 'indentLess', 'Enter': enterKey, 'Esc': escKey,
+  'Ctrl-S': () => save(), 'Cmd-S': () => save(),
+  'Ctrl-/': 'toggleComment', 'Cmd-/': 'toggleComment',
+  'Ctrl-Space': (ed) => helpers.suggest === 'off' ? CodeMirror.Pass : openHints(ed),
+  // several cursors
+  'Ctrl-D': 'selectNextOccurrence', 'Cmd-D': 'selectNextOccurrence',
+  'Shift-Ctrl-L': 'findAllUnder', 'Shift-Cmd-L': 'findAllUnder', 'Ctrl-F2': 'findAllUnder',
+  'Ctrl-Alt-Up': 'addCursorToPrevLine', 'Ctrl-Alt-Down': 'addCursorToNextLine',
+  'Cmd-Alt-Up': 'addCursorToPrevLine', 'Cmd-Alt-Down': 'addCursorToNextLine',
+  'Ctrl-U': 'undoSelection', 'Cmd-U': 'undoSelection',
+  // whole lines
+  'Alt-Up': 'swapLineUp', 'Alt-Down': 'swapLineDown',
+  'Shift-Alt-Up': copyLineUp, 'Shift-Alt-Down': 'duplicateLine',
+  'Shift-Ctrl-K': 'deleteLine', 'Shift-Cmd-K': 'deleteLine',
+  'Ctrl-Enter': 'insertLineAfter', 'Cmd-Enter': 'insertLineAfter',
+  'Shift-Ctrl-Enter': 'insertLineBefore', 'Shift-Cmd-Enter': 'insertLineBefore',
+  'Ctrl-L': 'selectLine', 'Cmd-L': 'selectLine',
+  'Ctrl-]': 'indentMore', 'Ctrl-[': 'indentLess', 'Cmd-]': 'indentMore', 'Cmd-[': 'indentLess',
+  // selections, brackets, comments, folding, wrapping
+  'Shift-Alt-Right': growSelection, 'Shift-Alt-Left': shrinkSelection,
+  'Shift-Ctrl-\\': matchingPair, 'Shift-Cmd-\\': matchingPair,
+  'Shift-Alt-A': blockComment,
+  'Shift-Ctrl-[': 'fold', 'Shift-Ctrl-]': 'unfold', 'Cmd-Alt-[': 'fold', 'Cmd-Alt-]': 'unfold',
+  'Alt-Z': toggleWrap,
+  // finding and going places
+  'Ctrl-G': 'jumpToLine', 'Ctrl-H': 'replace', 'Cmd-Alt-F': 'replace', 'F3': 'findNext', 'Shift-F3': 'findPrev',
+  // Emmet's actions (Tab expands an abbreviation; see tabKey)
+  'Ctrl-Alt-Right': emmetKey('emmetGoToNextEditPoint'), 'Ctrl-Alt-Left': emmetKey('emmetGoToPreviousEditPoint'),
+  'Shift-Ctrl-A': emmetKey('emmetWrapWithAbbreviation'), 'Shift-Cmd-A': emmetKey('emmetWrapWithAbbreviation'),
+  'Shift-Ctrl-;': emmetKey('emmetRemoveTag'), 'Shift-Cmd-;': emmetKey('emmetRemoveTag'),
+  "Shift-Ctrl-'": emmetKey('emmetSplitJoinTag'), "Shift-Cmd-'": emmetKey('emmetSplitJoinTag'),
+  'Shift-Ctrl-Y': emmetKey('emmetEvaluateMath'), 'Shift-Cmd-Y': emmetKey('emmetEvaluateMath'),
+  'Shift-Ctrl-.': emmetKey('emmetSelectNextItem'), 'Shift-Ctrl-,': emmetKey('emmetSelectPreviousItem'),
+  'Shift-Cmd-.': emmetKey('emmetSelectNextItem'), 'Shift-Cmd-,': emmetKey('emmetSelectPreviousItem'),
+  'Ctrl-Up': stepNumber('emmetIncrementNumber1'), 'Ctrl-Down': stepNumber('emmetDecrementNumber1'),
+};
+
 // ---- editor -------------------------------------------------------------------------------
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const cm = CodeMirror($('editor'), {
   value: '', mode: 'text/plain', theme: dark.matches ? 'material-darker' : 'default',
-  lineNumbers: true, lineWrapping: true, indentUnit: 2, tabSize: 2, indentWithTabs: false,
+  lineNumbers: true, lineWrapping: store.get('wrap', true), indentUnit: 2, tabSize: 2, indentWithTabs: false,
   styleActiveLine: true, matchBrackets: true, autoCloseBrackets: true, autoCloseTags: true,
   readOnly: 'nocursor',
   emmet: { mark: true, preview: true, markTagPairs: true, autoRenameTags: true },
-  extraKeys: {
-    'Tab': tabKey, 'Shift-Tab': 'indentLess', 'Enter': enterKey,
-    'Esc': (ed) => helpers.emmet ? ed.execCommand('emmetResetAbbreviation') : CodeMirror.Pass,
-    'Ctrl-S': () => save(), 'Cmd-S': () => save(),
-    'Ctrl-/': 'toggleComment', 'Cmd-/': 'toggleComment',
-    'Ctrl-Space': (ed) => helpers.suggest === 'off' ? CodeMirror.Pass : openHints(ed),
-  },
+  configureMouse: mouseKeys,
+  extraKeys: CodeMirror.normalizeKeyMap(KEYS),
 });
 dark.addEventListener('change', (e) => cm.setOption('theme', e.matches ? 'material-darker' : 'default'));
 
@@ -1557,6 +1789,7 @@ function applyHelpers() {
   cm.setOption('autoCloseTags', h.closeTags);
   cm.setOption('autoCloseBrackets', h.closeBrackets);
   cm.setOption('matchBrackets', h.matching);
+  cm.setOption('highlightSelectionMatches', h.matching ? { minChars: 2, delay: 150 } : false);   // other copies of the selected text
   cm.setOption('emmet', { mark: h.emmet, preview: h.emmet, markTagPairs: h.matching, autoRenameTags: h.matching && h.closeTags });
   cm.getWrapperElement().classList.toggle('pp-plain', !h.colors);
   if (h.suggest === 'off' && cm.state.completionActive) cm.closeHint();
@@ -1790,6 +2023,7 @@ async function openFile(path, { quiet = false } = {}) {
   $('empty').hidden = true;
   $('filePath').textContent = '/' + r.path; $('filePath').classList.add('open');
   store.set('last', r.path);
+  store.set('recent', [r.path, ...store.get('recent', []).filter((p) => p !== r.path)].slice(0, 10));
   cwd = parentOf(r.path);
   renderTree(); updateDirty();
   if (isPage(r.path) && !$('preview').hidden) previewGo(r.path);
@@ -1842,19 +2076,36 @@ async function save(force = false) {
 }
 
 // ---- file tree ----------------------------------------------------------------------------
+// A click opens a file or a folder; Ctrl+click (Cmd on a Mac) and Shift+click select several.
+// Drag rows onto a folder to move them (hold Ctrl, or Option on a Mac, to copy instead), or use
+// the right-click menu. While the list has the focus, Ctrl+C / Ctrl+X / Ctrl+V, Delete and F2
+// work too, and files pasted from the computer (a screenshot, say) are uploaded.
 let treeData = [];
 let cwd = '';
 const open = new Set(store.get('open', []));
+let selected = new Set();   // paths selected in the list
+let anchor = null;          // where a Shift+click range starts
+let clip = null;            // { cut, paths } after Copy or Cut
+let shown = [];             // the paths in the order the list shows them
+const DRAG_TYPE = 'application/x-pagepotter-paths';
 const parentOf = (p) => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
 const joinPath = (dir, name) => dir ? dir + '/' + name : name;
-const exists = (path) => {
-  const walk = (items) => items.some((it) => it.path === path || (it.dir && walk(it.children)));
-  return walk(treeData);
-};
+const inside = (p, dir) => p === dir || p.startsWith(dir + '/');
+const isPrivate = (p) => !!CONFIG.private && inside(p, 'private');
+function itemAt(path) {
+  let found = null;
+  const walk = (items) => items.some((it) => (it.path === path && (found = it)) || (it.dir && walk(it.children)));
+  walk(treeData);
+  return found;
+}
+const exists = (path) => itemAt(path) !== null;
+/** Leave out what is inside another one of the paths (moving a folder moves what's in it). */
+const topmost = (paths) => paths.filter((p) => !paths.some((q) => q !== p && p.startsWith(q + '/')));
 
 async function loadTree() {
   try { treeData = (await api('tree')).tree; }
   catch (e) { setStatus(e.message, 'err'); }
+  for (const p of [...selected]) if (!exists(p)) selected.delete(p);
   renderTree();
 }
 
@@ -1862,12 +2113,16 @@ function renderTree() {
   const box = $('tree');
   const scroll = box.scrollTop;
   box.textContent = '';
+  shown = [];
   const addRows = (items, depth) => {
     for (const it of items) {
       const row = document.createElement('div');
       row.className = 'row';
       row.setAttribute('role', 'treeitem');
+      row.dataset.path = it.path;
+      if (it.dir) row.dataset.dir = '1';
       row.style.paddingLeft = (8 + depth * 14) + 'px';
+      row.draggable = true;
       if ((cur && it.path === cur.path) || it.path === dbPath) row.classList.add('active');
       if (it.dir && it.path === cwd) row.classList.add('cwd');
       const twist = document.createElement('span'); twist.className = 'twist';
@@ -1894,37 +2149,123 @@ function renderTree() {
       const ren = document.createElement('button'); ren.textContent = '✎'; ren.title = 'Rename or move';
       ren.onclick = (e) => { e.stopPropagation(); renameItem(it); };
       const del = document.createElement('button'); del.textContent = '✕'; del.title = 'Delete';
-      del.onclick = (e) => { e.stopPropagation(); deleteItem(it); };
+      del.onclick = (e) => { e.stopPropagation(); deleteItems([it.path]); };
       acts.append(ren, del);
       row.append(twist, dot, name, acts);
-      row.onclick = () => {
-        if (it.dir) {
-          if (open.has(it.path) && cwd === it.path) open.delete(it.path); else open.add(it.path);
-          cwd = it.path; store.set('open', [...open]); renderTree();
-        } else openFile(it.path);
-      };
+      row.onclick = (e) => clickRow(e, it);
+      row.oncontextmenu = (e) => { e.stopPropagation(); treeMenu(e, it); };
+      row.ondragstart = (e) => dragStart(e, it);
       box.append(row);
-      if (it.dir && open.has(it.path)) addRows(it.children, depth + 1);
+      shown.push(it.path);
+      if (it.dir && open.has(it.path)) {
+        if (it.path === 'private' && CONFIG.private) box.append(privateNote(depth + 1));
+        addRows(it.children, depth + 1);
+      }
     }
   };
   const top = document.createElement('div');
   top.className = 'row' + (cwd === '' ? ' cwd' : '');
+  top.dataset.path = ''; top.dataset.dir = '1';
   top.style.paddingLeft = '8px';
   top.innerHTML = '<span class="twist">▾</span><span class="dot folder"></span><span class="name">/ (website)</span>';
-  top.onclick = () => { cwd = ''; renderTree(); };
+  top.onclick = () => { cwd = ''; select([], null); renderTree(); };
+  top.oncontextmenu = (e) => { e.stopPropagation(); treeMenu(e, null); };
   box.append(top);
   addRows(treeData, 1);
   box.scrollTop = scroll;
+  paintSelection();
   $('where').textContent = 'New files go in: /' + cwd;
 }
 
-async function newItem(type) {
+// What private/ is for, shown under the folder while it's open: the first thing anyone wonders.
+function privateNote(depth) {
+  const note = document.createElement('div');
+  note.className = 'tree-note';
+  note.dataset.path = 'private'; note.dataset.dir = '1';   // something dropped on the note goes into private/
+  note.style.paddingLeft = (8 + depth * 14 + 18) + 'px';
+  note.textContent = 'Visitors can\'t open this folder. It\'s the one place where your site\'s code can save files, '
+    + 'like a database or the messages from a form.';
+  note.oncontextmenu = (e) => { e.stopPropagation(); treeMenu(e, itemAt('private')); };
+  return note;
+}
+
+function select(paths, from = anchor) {
+  selected = new Set(paths);
+  anchor = from;
+  paintSelection();
+}
+function paintSelection() {
+  for (const row of $('tree').querySelectorAll('.row')) {
+    const p = row.dataset.path;
+    row.classList.toggle('sel', selected.has(p));
+    row.classList.toggle('cut', !!(clip && clip.cut && p && clip.paths.some((c) => inside(p, c))));
+  }
+}
+
+function clickRow(e, it) {
+  if (e.shiftKey && anchor !== null && shown.includes(anchor)) {   // a range, in the order shown
+    const a = shown.indexOf(anchor), b = shown.indexOf(it.path);
+    select(shown.slice(Math.min(a, b), Math.max(a, b) + 1));
+    $('tree').focus({ preventScroll: true });
+    return;
+  }
+  if (e.ctrlKey || e.metaKey) {
+    const s = new Set(selected);
+    if (s.has(it.path)) s.delete(it.path); else s.add(it.path);
+    select([...s], it.path);
+    $('tree').focus({ preventScroll: true });
+    return;
+  }
+  select([it.path], it.path);
+  if (it.dir) {
+    if (open.has(it.path) && cwd === it.path) open.delete(it.path); else open.add(it.path);
+    cwd = it.path; store.set('open', [...open]); renderTree();
+    $('tree').focus({ preventScroll: true });
+  } else openFile(it.path);
+}
+
+/** The folder something goes into when it's dropped or pasted on this row (a file: its folder). */
+function folderOf(row) {
+  if (!row) return '';
+  return row.dataset.dir ? row.dataset.path : parentOf(row.dataset.path);
+}
+
+function dragStart(e, it) {
+  if (!selected.has(it.path)) select([it.path], it.path);
+  const paths = topmost([...selected]);
+  e.dataTransfer.setData(DRAG_TYPE, JSON.stringify(paths));
+  e.dataTransfer.setData('text/plain', paths.map(linkTo).join('\n'));   // dropped into the code: the path
+  e.dataTransfer.effectAllowed = 'copyMove';
+}
+
+let dropShown = null;
+function markDrop(dir) {
+  if (dir === dropShown) return;
+  dropShown = dir;
+  for (const row of $('tree').querySelectorAll('.row')) row.classList.toggle('drop', dir !== null && !!row.dataset.dir && row.dataset.path === dir);
+}
+
+function moved(from, to) {   // something was renamed or moved: the open file, folders and preview follow
+  const remap = (p) => p === from ? to : p.startsWith(from + '/') ? to + p.slice(from.length) : p;
+  if (cur && cur.path !== remap(cur.path)) { cur.path = remap(cur.path); $('filePath').textContent = '/' + cur.path; store.set('last', cur.path); }
+  if (dbPath && dbPath !== remap(dbPath)) { dbPath = remap(dbPath); $('filePath').textContent = '/' + dbPath; }
+  for (const p of [...open]) { const q = remap(p); if (q !== p) { open.delete(p); open.add(q); } }
+  store.set('open', [...open]);
+  cwd = remap(cwd);
+  if (previewPath) previewPath = remap(previewPath);
+  selected = new Set([...selected].map(remap));
+  updateDirty();
+}
+
+async function newItem(type, dir = cwd) {
   const what = type === 'dir' ? 'folder' : 'file';
-  const name = prompt('Name of the new ' + what + ' in /' + cwd + (type === 'dir' ? '' : '\n(for example: about.html, style.css, test.php)'), '');
+  const name = prompt('Name of the new ' + what + ' in /' + dir + (type === 'dir' ? '' : '\n(for example: about.html, style.css, test.php)'), '');
   if (!name || !name.trim()) return;
   try {
-    const r = await api('create', { path: joinPath(cwd, name.trim()), type });
-    if (type === 'dir') { open.add(r.path); cwd = r.path; store.set('open', [...open]); }
+    const r = await api('create', { path: joinPath(dir, name.trim()), type });
+    if (dir) open.add(dir);
+    if (type === 'dir') { open.add(r.path); cwd = r.path; }
+    store.set('open', [...open]);
     await loadTree();
     if (type !== 'dir') await openFile(r.path);
     setStatus('Created /' + r.path, 'ok');
@@ -1934,59 +2275,174 @@ async function newItem(type) {
 async function renameItem(it) {
   const to = prompt('New name for /' + it.path + '\n(you can also move it: type a path like images/' + it.name + ')', it.path);
   if (!to || to.trim() === it.path) return;
-  if (cur && (cur.path === it.path || cur.path.startsWith(it.path + '/')) && isDirty()) {
-    alert('Save the open file first.'); return;
-  }
+  if (cur && inside(cur.path, it.path) && isDirty()) { alert('Save the open file first.'); return; }
   try {
     const r = await api('rename', { from: it.path, to: to.trim() });
-    if (cur && cur.path === it.path) { cur.path = r.path; $('filePath').textContent = '/' + r.path; store.set('last', r.path); }
-    else if (cur && cur.path.startsWith(it.path + '/')) { cur.path = r.path + cur.path.slice(it.path.length); $('filePath').textContent = '/' + cur.path; }
-    if (it.dir && open.has(it.path)) { open.delete(it.path); open.add(r.path); store.set('open', [...open]); }
-    if (cwd === it.path || cwd.startsWith(it.path + '/')) cwd = r.path + cwd.slice(it.path.length);
-    await loadTree(); updateDirty();
+    moved(it.path, r.path);
+    await loadTree();
     setStatus('Renamed to /' + r.path, 'ok');
   } catch (e) { setStatus(e.message, 'err'); }
 }
 
-async function deleteItem(it) {
-  const count = (items) => items.reduce((n, x) => n + 1 + (x.dir ? count(x.children) : 0), 0);
-  const msg = (it.dir
-    ? 'Delete the folder /' + it.path + ' and everything in it (' + count(it.children) + ' items)?'
-    : 'Delete /' + it.path + '?')
-    + '\n\nThe history of text files is kept: to get one back, make a new file with the same name and open History.';
-  if (!confirm(msg)) return;
-  try {
-    await api('delete', { path: it.path });
-    if (cur && (cur.path === it.path || cur.path.startsWith(it.path + '/'))) closeFile();
-    if (dbPath && (dbPath === it.path || dbPath.startsWith(it.path + '/'))) { closeDb(); closeFile(); }
-    if (cwd === it.path || cwd.startsWith(it.path + '/')) cwd = parentOf(it.path);
-    await loadTree();
-    setStatus('Deleted /' + it.path, 'ok');
-  } catch (e) { setStatus(e.message, 'err'); }
+function setClip(paths, cut) {
+  clip = { cut, paths: topmost(paths) };
+  paintSelection();
+  const what = clip.paths.length === 1 ? '/' + clip.paths[0] : clip.paths.length + ' items';
+  setStatus((cut ? 'Cut ' : 'Copied ') + what + ': paste into a folder with Ctrl+V or the right-click menu', 'ok');
 }
 
-async function uploadFiles(fileList) {
-  const files = [...fileList];
+async function paste(dir) {
+  if (!clip) return;
+  const { cut, paths } = clip;
+  if (cut) clip = null;   // what was cut moves once; a copy can be pasted again
+  await pasteInto(dir, paths, cut);
+}
+
+/** Copy or move paths into a folder. A copy whose name is taken gets " copy" added; a move
+ *  never replaces anything. */
+async function pasteInto(dir, paths, move) {
+  paths = topmost(paths);
+  if (move && cur && isDirty() && paths.some((p) => inside(cur.path, p))) { alert('Save the open file first.'); return; }
+  const done = [], problems = [];
+  for (const p of paths) {
+    try {
+      if (!move) { done.push((await api('copy', { from: p, dir })).path); continue; }
+      if (parentOf(p) === dir) continue;
+      if (inside(dir, p)) throw new Error('/' + p + ' can\'t go inside itself');
+      const r = await api('rename', { from: p, to: joinPath(dir, p.split('/').pop()) });
+      moved(p, r.path);
+      done.push(r.path);
+    } catch (e) { problems.push(e.message); }
+  }
+  if (dir) { open.add(dir); store.set('open', [...open]); }
+  await loadTree();
+  if (done.length) select(done, done[0]);
+  if (problems.length) setStatus(problems.join('; '), 'err');
+  else if (done.length) setStatus((move ? 'Moved ' : 'Copied ') + (done.length === 1 ? 'to /' + done[0] : done.length + ' items to /' + dir), 'ok');
+}
+
+async function duplicate(paths) {
+  for (const p of topmost(paths)) await pasteInto(parentOf(p), [p], false);
+}
+
+async function deleteItems(paths) {
+  paths = topmost(paths);
+  const items = paths.map(itemAt).filter(Boolean);
+  if (!items.length) return;
+  const count = (list) => list.reduce((n, x) => n + 1 + (x.dir ? count(x.children) : 0), 0);
+  const what = items.length > 1 ? items.length + ' items (' + count(items) + ' with what is in the folders)'
+    : items[0].dir ? 'the folder /' + items[0].path + ' and everything in it (' + count(items[0].children) + ' items)'
+    : '/' + items[0].path;
+  if (!confirm('Delete ' + what + '?\n\nThe history of text files is kept: to get one back, make a new file with the same name and open History.')) return;
+  let gone = 0;
+  for (const it of items) {
+    try { await api('delete', { path: it.path }); gone++; }
+    catch (e) { setStatus(e.message, 'err'); continue; }
+    if (cur && inside(cur.path, it.path)) closeFile();
+    if (dbPath && inside(dbPath, it.path)) { closeDb(); closeFile(); }
+    if (inside(cwd, it.path)) cwd = parentOf(it.path);
+  }
+  selected.clear();
+  await loadTree();
+  if (gone) setStatus('Deleted ' + (items.length === 1 ? '/' + items[0].path : gone + ' items'), 'ok');
+}
+
+function stampName(name) {   // a screenshot pasted as "image.png" gets a name of its own
+  const d = new Date(), two = (n) => String(n).padStart(2, '0');
+  const stamp = d.getFullYear() + two(d.getMonth() + 1) + two(d.getDate()) + '-' + two(d.getHours()) + two(d.getMinutes()) + two(d.getSeconds());
+  return 'pasted-' + stamp + '.' + ext(name);
+}
+
+async function uploadFiles(fileList, dir = cwd, pasted = false) {
+  const files = [...fileList].map((f) => pasted && /^image\.(png|jpe?g|gif|webp)$/i.test(f.name)
+    ? new File([f], stampName(f.name), { type: f.type }) : f);
   if (!files.length) return;
-  const clash = files.filter((f) => exists(joinPath(cwd, f.name))).map((f) => f.name);
+  const clash = files.filter((f) => exists(joinPath(dir, f.name))).map((f) => f.name);
   let overwrite = false;
   if (clash.length) {
-    overwrite = confirm('These already exist in /' + cwd + ':\n' + clash.join('\n') + '\n\nOK = replace them\nCancel = skip them');
+    overwrite = confirm('These already exist in /' + dir + ':\n' + clash.join('\n') + '\n\nOK = replace them\nCancel = skip them');
   }
   const big = files.find((f) => f.size > 50 * 1024 * 1024);
   if (big) { setStatus(big.name + ' is over 50 MB, too big', 'err'); return; }
   const fd = new FormData();
-  fd.append('dir', cwd);
+  fd.append('dir', dir);
   fd.append('overwrite', overwrite ? '1' : '0');
   files.forEach((f) => { if (overwrite || !clash.includes(f.name)) fd.append('files[]', f, f.name); });
   if (!fd.has('files[]')) return;
   setStatus('Uploading…', '', true);
   try {
     const r = await api('upload', fd);
+    if (dir) { open.add(dir); store.set('open', [...open]); }
     await loadTree();
+    select(r.uploaded, r.uploaded[0] || null);
     if (r.errors.length) setStatus('Uploaded ' + r.uploaded.length + '. Problems: ' + r.errors.join('; '), 'err');
-    else setStatus('Uploaded ' + r.uploaded.length + ' file(s) to /' + cwd, 'ok');
+    else setStatus('Uploaded ' + r.uploaded.length + ' file(s) to /' + dir, 'ok');
   } catch (e) { setStatus('Upload failed: ' + e.message, 'err'); }
+}
+
+function downloadUrl(url) {
+  const a = document.createElement('a');
+  a.href = url; a.download = '';
+  document.body.append(a); a.click(); a.remove();
+}
+
+/** The right-click menu: for a row (it), or for the whole site (it = null). */
+function treeMenu(e, it) {
+  e.preventDefault();
+  $('tree').focus({ preventScroll: true });
+  if (it && !selected.has(it.path)) select([it.path], it.path);
+  if (!it) select([], null);
+  const paths = it ? topmost([...selected]) : [];
+  const one = paths.length === 1 ? itemAt(paths[0]) : null;
+  const dir = !it ? '' : one && one.dir ? one.path : parentOf(it.path);
+  const items = [];
+  if (!it || (one && one.dir)) {
+    items.push({ label: 'New file', act: () => newItem('file', dir) },
+               { label: 'New folder', act: () => newItem('dir', dir) },
+               { label: 'Upload here…', act: () => { cwd = dir; renderTree(); $('uploadInput').click(); } }, '-');
+  }
+  if (paths.length) {
+    items.push({ label: 'Cut', key: mac ? '⌘X' : 'Ctrl+X', act: () => setClip(paths, true) },
+               { label: 'Copy', key: mac ? '⌘C' : 'Ctrl+C', act: () => setClip(paths, false) });
+  }
+  if (clip) {
+    const n = clip.paths.length;
+    items.push({ label: 'Paste' + (n > 1 ? ' ' + n + ' items' : '') + (dir ? ' into /' + dir : ''), key: mac ? '⌘V' : 'Ctrl+V', act: () => paste(dir) });
+  }
+  if (paths.length) items.push({ label: 'Duplicate', act: () => duplicate(paths) });
+  if (one) items.push('-', { label: 'Rename or move…', key: 'F2', act: () => renameItem(one) });
+  if (one && !one.dir) {
+    items.push({ label: 'Copy path', act: () => copyText(linkTo(one.path), 'the path') });
+    if (isImage(one.path)) items.push({ label: 'Copy <img> tag', act: () => copyText('<img src="' + linkTo(one.path) + '" alt="">', 'an <img> tag') });
+    if (!isPrivate(one.path)) items.push({ label: 'Open on the site ↗', act: () => window.open(siteUrl(one.path), '_blank', 'noopener') });
+    items.push({ label: 'Download', act: () => downloadUrl('?download=file&path=' + encodeURIComponent(one.path)) });
+  }
+  if (!it || (one && one.dir)) items.push({ label: 'Download as .zip', act: () => downloadUrl('?download=zip&path=' + encodeURIComponent(dir)) });
+  if (paths.length) items.push('-', { label: paths.length > 1 ? 'Delete ' + paths.length + ' items' : 'Delete', key: mac ? '⌘⌫' : 'Delete', act: () => deleteItems(paths) });
+  showMenu(e.clientX, e.clientY, items);
+}
+
+function showMenu(x, y, items) {
+  closePops();
+  const m = $('menu');
+  m.textContent = '';
+  let sep = false;
+  for (const item of items) {
+    if (item === '-') { sep = m.children.length > 0; continue; }
+    if (sep) { const hr = document.createElement('div'); hr.className = 'menu-sep'; m.append(hr); sep = false; }
+    const b = document.createElement('button');
+    b.className = 'menu-item'; b.setAttribute('role', 'menuitem');
+    const label = document.createElement('span'); label.textContent = item.label;
+    b.append(label);
+    if (item.key) { const k = document.createElement('kbd'); k.textContent = item.key; b.append(k); }
+    b.onclick = () => { closePops(); item.act(); };
+    m.append(b);
+  }
+  m.hidden = false;
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 4)) + 'px';
+  m.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 4)) + 'px';
+  m.querySelector('button').focus();
 }
 
 // ---- small helpers ------------------------------------------------------------------------
@@ -2033,6 +2489,71 @@ function placeBelow(pop, btn) {
 }
 document.addEventListener('mousedown', (e) => { if (!e.target.closest('.pop, #helpBtn, #historyBtn')) closePops(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePops(); });
+
+// ---- go to file (Ctrl+P) ------------------------------------------------------------------
+// Type a few letters of a file's name, Enter opens it. The last opened files come first.
+let qoItems = [], qoIndex = 0;
+function allFiles() {
+  const out = [];
+  const walk = (items) => { for (const it of items) { if (it.dir) walk(it.children); else out.push(it.path); } };
+  walk(treeData);
+  return out;
+}
+function fuzzy(path, q) {   // every typed letter in order; letters in the file name and back to back count more
+  const p = path.toLowerCase(), base = p.lastIndexOf('/') + 1;
+  let score = 0, at = 0, run = 0;
+  for (const ch of q) {
+    const i = p.indexOf(ch, at);
+    if (i < 0) return -1;
+    run = i === at ? run + 1 : 0;
+    score += 1 + run * 2 + (i >= base ? 2 : 0);
+    at = i + 1;
+  }
+  return score - p.length / 100;
+}
+function quickOpen() {
+  closePops();
+  $('quickOpen').hidden = false;
+  $('qoInput').value = '';
+  renderQuickOpen();
+  $('qoInput').focus();
+}
+function renderQuickOpen() {
+  const q = $('qoInput').value.toLowerCase().replace(/\s+/g, '');
+  const files = allFiles(), recent = store.get('recent', []).filter((p) => files.includes(p));
+  qoItems = (q ? files.map((p) => [p, fuzzy(p, q)]).filter(([, s]) => s >= 0).sort((a, b) => b[1] - a[1]).map(([p]) => p)
+               : [...recent, ...files.filter((p) => !recent.includes(p))]).slice(0, 50);
+  qoIndex = 0;
+  const list = $('qoList');
+  list.textContent = qoItems.length ? '' : 'No file matches';
+  qoItems.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.className = 'qo-item' + (i === 0 ? ' on' : '');
+    const name = document.createElement('span'); name.textContent = p.split('/').pop();
+    const where = document.createElement('span'); where.className = 'muted'; where.textContent = '/' + parentOf(p);
+    b.append(name, where);
+    b.onmousedown = (e) => e.preventDefault();   // the typing stays in the box
+    b.onclick = () => pickQuickOpen(i);
+    list.append(b);
+  });
+}
+function quickOpenKeys(e) {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!qoItems.length) return;
+    qoIndex = (qoIndex + (e.key === 'ArrowDown' ? 1 : -1) + qoItems.length) % qoItems.length;
+    [...$('qoList').children].forEach((b, i) => b.classList.toggle('on', i === qoIndex));
+    $('qoList').children[qoIndex].scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    pickQuickOpen(qoIndex);
+  }
+}
+function pickQuickOpen(i) {
+  const p = qoItems[i];
+  closePops();
+  if (p) openFile(p); else if (cur) cm.focus();
+}
 
 // ---- history ------------------------------------------------------------------------------
 async function showHistory() {
@@ -2298,11 +2819,65 @@ $('refreshBtn').onclick = loadTree;
 $('uploadBtn').onclick = () => $('uploadInput').click();
 $('uploadInput').onchange = (e) => { uploadFiles(e.target.files); e.target.value = ''; };
 const treeBox = $('tree');
-treeBox.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); treeBox.classList.add('drop'); } });
-treeBox.addEventListener('dragleave', () => treeBox.classList.remove('drop'));
-treeBox.addEventListener('drop', (e) => { e.preventDefault(); treeBox.classList.remove('drop'); uploadFiles(e.dataTransfer.files); });
+treeBox.tabIndex = 0;
+treeBox.addEventListener('contextmenu', (e) => { if (!e.target.closest('.row')) treeMenu(e, null); });
+treeBox.addEventListener('dragover', (e) => {
+  const ours = e.dataTransfer.types.includes(DRAG_TYPE);
+  if (!ours && !e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = !ours || e.ctrlKey || (mac && e.altKey) ? 'copy' : 'move';
+  markDrop(folderOf(e.target.closest('.row, .tree-note')));
+});
+treeBox.addEventListener('dragleave', (e) => { if (!treeBox.contains(e.relatedTarget)) markDrop(null); });
+treeBox.addEventListener('dragend', () => markDrop(null));
+treeBox.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const dir = folderOf(e.target.closest('.row, .tree-note'));
+  markDrop(null);
+  if (e.dataTransfer.types.includes(DRAG_TYPE)) {
+    pasteInto(dir, JSON.parse(e.dataTransfer.getData(DRAG_TYPE) || '[]'), !(e.ctrlKey || (mac && e.altKey)));
+  } else if (e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files, dir);
+});
+treeBox.addEventListener('keydown', (e) => {
+  const one = selected.size === 1 ? itemAt([...selected][0]) : null;
+  if ((e.key === 'Delete' || (mac && e.metaKey && e.key === 'Backspace')) && selected.size) { e.preventDefault(); deleteItems([...selected]); }
+  else if (e.key === 'F2' && one) { e.preventDefault(); renameItem(one); }
+  else if (e.key === 'Enter' && one && !one.dir) { e.preventDefault(); openFile(one.path); }
+  else if (e.key === 'Escape') { select([], null); if (clip) { clip = null; paintSelection(); } }
+});
+// Ctrl+C / Ctrl+X / Ctrl+V while the file list has the focus. A copied file also lands in the
+// clipboard as its path, for pasting into the code. Pasted files from the computer are uploaded.
+const listFocused = () => treeBox.contains(document.activeElement);
+function clipEvent(e, cut) {
+  if (!listFocused() || !selected.size) return;
+  e.preventDefault();
+  setClip([...selected], cut);
+  e.clipboardData.setData('text/plain', clip.paths.map(linkTo).join('\n'));
+}
+document.addEventListener('copy', (e) => clipEvent(e, false));
+document.addEventListener('cut', (e) => clipEvent(e, true));
+document.addEventListener('paste', (e) => {
+  if (!listFocused()) return;
+  e.preventDefault();
+  const one = selected.size === 1 ? itemAt([...selected][0]) : null;
+  const dir = one ? (one.dir ? one.path : parentOf(one.path)) : cwd;
+  const files = [...((e.clipboardData && e.clipboardData.files) || [])];
+  if (files.length) uploadFiles(files, dir, true);
+  else if (clip) paste(dir);
+});
+$('menu').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  e.preventDefault();
+  const items = [...$('menu').querySelectorAll('button')];
+  const i = items.indexOf(document.activeElement);
+  items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+});
+$('qoInput').addEventListener('input', renderQuickOpen);
+$('qoInput').addEventListener('keydown', quickOpenKeys);
 document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
+  if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); quickOpen(); }
 });
 addEventListener('beforeunload', (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ''; } });
 if (matchMedia('(max-width: 760px)').matches) { $('side').classList.add('hidden'); $('sideBtn').setAttribute('aria-pressed', 'false'); }

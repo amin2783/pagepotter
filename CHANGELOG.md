@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Moving and copying files: drag files and folders onto a folder to move them (hold Ctrl, or Option on a Mac, to copy), or right-click for New file, New folder, Upload here, Cut, Copy, Paste, Duplicate, Rename, Copy path, Open on the site, Download, Download as .zip and Delete. Ctrl+click and Shift+click select several. In the file list, Ctrl+C, Ctrl+X, Ctrl+V, Delete and F2 work too. A copy whose name is taken gets "copy" added; a move never replaces anything.
+- Files copied on the computer, or a screenshot, can be pasted into the file list to upload them, and files dragged in from the computer land in the folder they're dropped on.
+- Single files (also the ones in `private/`) and any folder as a `.zip` can be downloaded.
+- Emmet's other actions have keys now: next and previous edit point, wrap with an abbreviation, balance, go to the tag pair, remove a tag, split or join a tag, plus or minus 1 on a number, work out a sum, select the next or previous part, and comment a tag or rule.
+- For people who know VS Code, without showing up anywhere in the editor (docs/editor.md lists them): several cursors (Alt+click, Ctrl+D, Ctrl+Shift+L, Ctrl+Alt+Up/Down), box selection, moving, copying and deleting lines, selecting a line, growing and shrinking the selection, jumping to the matching bracket, block comments, folding, line wrapping on Alt+Z, Ctrl+G, Ctrl+H, F3, and Ctrl+P to go to a file. Other copies of the selected text are highlighted, unless typing help is Plain.
+- Opening `private/` in the file list shows a short note under it on what the folder is for.
+- Fixed: with Python on, the home page and every other folder went to the app even when they had an `index.html` or `index.php`. Those pages come first now; the app gets the folders without one, and every address that isn't a file.
+- Setup installs packages without apt's "recommended" extras: Python with Flask takes 6 MB instead of 36 (no Babel translations, no cryptography), certbot and MariaDB a little less. composer gets `unzip`, which it needs, and leaves out `require-dev` packages.
+- The README says how much disk and memory each part takes, measured with Ubuntu 24.04's packages and the real programs.
+- Four more files from CodeMirror 5.65.18 are bundled for this: the Sublime key map (for its multi-cursor and line commands; the keys themselves are VS Code's), folding, and match highlighting.
+
 ## v0.4.0 (2026-12-05)
 
 Installs from 0.3 keep working as they are after `sudo pagepotter update`: the new questions count as no until `sudo pagepotter setup` asks them.
@@ -11,6 +24,18 @@ Installs from 0.3 keep working as they are after `sudo pagepotter update`: the n
 - Packages from a file: `composer.json` and `requirements.txt` are installed a few seconds after they're saved, by a systemd watcher that runs as the owner of the site's files in a sandbox, with composer's scripts and plugins off. What the install says shows under Errors. `vendor/` and the lists are never served.
 - MariaDB, optional: a database and a user per site, with the login in `private/database.txt`.
 - The checks also write in `private/` as the site, open it as a visitor, ask the Python app, and log in to MariaDB.
+
+### Known issues and limitations
+
+- With Python on, a folder's `index.html` or `index.php` is never shown: the home page and every other folder go to the app.
+- Not yet installed on a real server: tested in a sandbox with stand-ins for nginx, php-fpm, certbot, systemd and MariaDB, with a real Flask app and real pip installs, and in a headless browser.
+- `pagepotter update` follows the main branch, not releases.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- Files can only be moved by renaming them with a path, one at a time: no copying, no drag and drop, no right-click menu, and only the whole site downloads (so the files in `private/` can't be downloaded at all).
+- Emmet only expands abbreviations; its other actions (next edit point, wrap, balance, ...) have no keys.
+- No multiple cursors or other editing shortcuts beyond the basics.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.3.0 (2026-12-05)
 

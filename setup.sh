@@ -34,7 +34,7 @@ command -v git >/dev/null || need+=(git)
 if [ "${#need[@]}" -gt 0 ]; then
     echo "installing ${need[*]}…"
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${need[@]}"
 fi
 
 if [ "$here" != "$home" ]; then

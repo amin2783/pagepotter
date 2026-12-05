@@ -11,7 +11,7 @@ pagepotter puts a code editor on the internet and runs a beginner's PHP on the s
 - **Files.** Every path is normalised and checked to stay inside the site folder: no `..`, no following symlinks out of it. php-fpm's `open_basedir` enforces the same thing a second time: the editor's PHP can only open the site folder, its own code, its two settings files, its state folder and the site's two error logs.
 - **No shell.** `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen` and friends are disabled in the editor's PHP, and so is `putenv`, which together with `mail()` is a known way around that list. The PHP syntax check uses PHP's own parser, not a command.
 - **Headers.** A Content-Security-Policy (the editor's page runs only its own scripts, can't be framed, and frames only the learner's site), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, HSTS, `Cache-Control: no-store` on the editor's pages, and `noindex` for search engines (plus a `robots.txt` that disallows everything).
-- **What the editor keeps.** File history and the typing-help setting are in its state folder, `/var/lib/pagepotter`, which only the editor's user can open. The `.zip` download and every API call need the login.
+- **What the editor keeps.** File history and the typing-help setting are in its state folder, `/var/lib/pagepotter`, which only the editor's user can open. Downloads and every API call need the login.
 - **The preview.** The learner's page is shown in a sandboxed frame without the right to navigate the editor's tab, so a script copied from somewhere can't send the editor away and lose unsaved work.
 
 ## The learner's site

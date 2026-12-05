@@ -54,7 +54,7 @@ The first time a server uses Let's Encrypt, setup also asks you to accept their 
 ## What it does
 
 1. **Checks** the system, the answers, and that both domains point at this server. If the server sits behind NAT (some cloud providers), the public address isn't on any network interface, so setup asks `api.ipify.org` for it.
-2. **Installs** what's missing: nginx, certbot, php-fpm, php-cli, openssl, and what the answers need (the PHP extensions, `composer`, Python's Flask and `venv`, `acl`, MariaDB). If the PHP extensions or composer fail to install, setup warns and carries on; the site works without them.
+2. **Installs** what's missing: nginx, certbot, php-fpm, php-cli, openssl, and what the answers need (the PHP extensions, `composer`, Python's Flask and `venv`, `acl`, MariaDB). Only what's needed: apt's "recommended" extras are left out (for Flask alone they'd add 33 MB of translations and libraries a beginner's site doesn't use). If the PHP extensions or composer fail to install, setup warns and carries on; the site works without them.
 3. **Backs up** `/etc/nginx`, the php-fpm pool folders, `/etc/pagepotter` and pagepotter's systemd units to `/var/backups/pagepotter/before-<date>.tar.gz` (the newest 20 are kept).
 4. **Users and folders**:
    - The editor runs as the owner of the site folder. For a new folder that is a new system user, `pagepotter`, with no login. If an existing folder belongs to root, setup offers to hand it to `pagepotter`, because the editor must never run as root.
@@ -80,14 +80,14 @@ The site's user gets its write access through ACLs (`setfacl`), so the files sti
 
 ## Python
 
-With Python on, `app.py` in the site folder is a [Flask](https://flask.palletsprojects.com/) app. nginx serves the files that exist (CSS, images, `static/`), and every other address goes to the app. Flask comes from the system's packages, so `from flask import Flask` works right away.
+With Python on, `app.py` in the site folder is a [Flask](https://flask.palletsprojects.com/) app. nginx serves the files that exist (pages, CSS, images, `static/`) and a folder's `index.html`, and every other address goes to the app. Flask comes from the system's packages, so `from flask import Flask` works right away.
 
 - The app runs as `pagepotter-site`, as a systemd service (`pagepotter-python.service`) with 256 MB of memory, half a CPU, no access to the rest of the system, and write access only to `private/`.
 - It starts again by itself when a `.py` file in the site changes, so a save in the editor shows on the next page load. Templates in `templates/` show their changes without a restart.
 - Mistakes show on the page (like PHP's errors) and in the editor under Errors, and so does what `print()` prints.
 - Without an `app.py`, the site shows a short note on how to start one.
 
-`.py` files themselves are never served. If PHP is on as well, `.php` files go to PHP and everything else that isn't a file goes to Python.
+`.py` files themselves are never served. If PHP is on as well, `.php` files go to PHP (a folder's `index.php` too), and everything else that isn't a file goes to Python. So a site can mix them: `index.html` or `index.php` for the home page, and the app for the addresses it makes up.
 
 ## Packages
 
@@ -96,7 +96,7 @@ With packages on, the learner lists what they need, the way real projects do, an
 - PHP: `composer.json` (for example `{"require": {"monolog/monolog": "^3"}}`). composer puts the packages in `vendor/`; the code loads them with `require __DIR__ . '/vendor/autoload.php';`.
 - Python: `requirements.txt`, one package per line. pip installs them into the site's own Python environment, `/var/lib/pagepotter-python`, and the app starts again with them.
 
-A systemd watcher (`pagepotter-packages.path`) notices the saved list and starts the install a few seconds later. It runs as the owner of the site's files and may only write the site folder, the Python environment and its own state, with memory, CPU and time limits. composer runs with `--no-scripts --no-plugins`. What the install prints shows in the editor under Errors. `vendor/`, `composer.json`, `composer.lock` and `requirements.txt` are never served.
+A systemd watcher (`pagepotter-packages.path`) notices the saved list and starts the install a few seconds later. It runs as the owner of the site's files and may only write the site folder, the Python environment and its own state, with memory, CPU and time limits. composer runs with `--no-scripts --no-plugins`, and leaves out the packages listed under `require-dev` (test tools, which need a terminal). What the install prints shows in the editor under Errors. `vendor/`, `composer.json`, `composer.lock` and `requirements.txt` are never served.
 
 composer can't install PHP extensions; those come from the server's packages, which is why setup offers the common ones.
 

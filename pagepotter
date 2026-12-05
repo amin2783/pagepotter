@@ -683,7 +683,16 @@ SITE_PHP = r'''    location ~ \.php$ {
     }
 '''
 
-SITE_PYTHON = r'''    # Addresses that aren't files go to the Python app (app.py).
+SITE_PYTHON = r'''    # Addresses that aren't files go to the Python app (app.py); so do folders without an
+    # index.html or index.php (the last name in "index" above), with their own address.
+    location = /pagepotter-python {
+        internal;
+        proxy_pass http://unix:{{SOCK}}:$request_uri;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
     location @python {
         proxy_pass http://unix:{{SOCK}};
         proxy_set_header Host $host;
@@ -961,9 +970,9 @@ def site_config(L):
     a, php, py = L.a, L.on('PHP'), L.on('PYTHON')
     return HEADER + fill(HTTP_SERVER, DOMAIN=a['SITE_DOMAIN'], ACME=ACME_ROOT) + fill(
         SITE_SERVER, DOMAIN=a['SITE_DOMAIN'], TLS=tls_lines(a['SITE_DOMAIN']), SITE_ROOT=a['SITE_ROOT'],
-        INDEX='index.php index.html index.htm' if php else 'index.html index.htm', LOG=L.logs['nginx'],
-        NOINDEX='' if a['INDEXABLE'] == 'yes' else NOINDEX,
-        TRY='try_files $uri @python;' if py else 'try_files $uri $uri/ =404;',
+        INDEX=('index.php ' if php else '') + 'index.html index.htm' + (' /pagepotter-python' if py else ''),
+        LOG=L.logs['nginx'], NOINDEX='' if a['INDEXABLE'] == 'yes' else NOINDEX,
+        TRY='try_files $uri $uri/ @python;' if py else 'try_files $uri $uri/ =404;',
         PHP=fill(SITE_PHP, SOCK=L.site_sock) if php else '',
         PYTHON=fill(SITE_PYTHON, SOCK=L.python_sock) if py else '',
         PRIVATE=SITE_PRIVATE if L.on('PRIVATE') else '',
@@ -982,7 +991,8 @@ def apt_install(names):
     say('installing: ' + ' '.join(names))
     env_cmd = ['env', 'DEBIAN_FRONTEND=noninteractive']
     run(env_cmd + ['apt-get', 'update', '-qq'])
-    run(env_cmd + ['apt-get', 'install', '-y', '-qq', *names])
+    # Without the "recommended" extras: Flask alone is 6 MB instead of 39 (Babel's translations, cryptography, ...).
+    run(env_cmd + ['apt-get', 'install', '-y', '-qq', '--no-install-recommends', *names])
 
 
 def packages(learners):
@@ -1012,7 +1022,7 @@ def packages(learners):
     if any(L.on('PHP') and L.on('PHP_EXTRAS') for L in learners):
         extras += [f'php{v}-{e}' for e in PHP_EXTRAS]
     if any(L.on('PHP') and L.packages() for L in learners):
-        extras.append('composer')
+        extras += ['composer', 'unzip']   # composer unpacks the packages it downloads with unzip
     if any(L.mariadb() and L.on('PHP') for L in learners):
         extras.append(f'php{v}-mysql')
     if any(L.mariadb() and L.on('PYTHON') for L in learners):

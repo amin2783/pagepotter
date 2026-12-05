@@ -59,8 +59,8 @@ def main(site, log_path, venv, state_path):
         lock = os.path.join(site, 'composer.lock')
         current = os.path.exists(lock) and os.path.getmtime(lock) >= os.path.getmtime(os.path.join(site, 'composer.json'))
         # The list changed since composer.lock was written: work out the versions again.
-        if install('composer.json', ['composer', 'install' if current else 'update', '--no-scripts', '--no-plugins',
-                                     '--no-interaction', '--no-progress', '--no-ansi']):
+        if install('composer.json', ['composer', 'install' if current else 'update', '--no-dev', '--no-scripts',
+                                     '--no-plugins', '--no-interaction', '--no-progress', '--no-ansi']):
             state['composer.json'] = h
     h = digest('requirements.txt')
     if h and h != state.get('requirements.txt') and os.path.isdir(venv):

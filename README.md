@@ -27,6 +27,7 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Code
   - **history**: every save keeps the version it replaces, and one click brings it back
   - **errors**: what the site's PHP and web server report, with hints for the common mistakes
   - a preview of the page next to the code, reloaded on every save, at full, phone, tablet or laptop width
+  - a file list where you drag files into folders, or right-click to copy, paste, duplicate, rename or download them; paste a screenshot to upload it
   - copy a file's path or an `<img>` tag from the file list, and download the whole site as a `.zip`
   - a login page that keeps a computer logged in for 30 days after its last visit
 - **HTTPS** for both, from Let's Encrypt, renewed automatically.
@@ -40,11 +41,53 @@ People starting out with web development, and the parents, teachers or mentors w
 
 ## What you need
 
-- A server running **Ubuntu 24.04 or 26.04**, or **Debian 12 or 13**, with root access. A 1 GB VPS is plenty.
+- A server running **Ubuntu 24.04 or 26.04**, or **Debian 12 or 13**, with root access. A 1 GB VPS is plenty (see [How much it uses](#how-much-it-uses)).
 - **Two domain names** pointing at the server: one for the site, one for the editor (for example `example.com` and `edit.example.com`). Free subdomains from [DuckDNS](https://www.duckdns.org) work fine.
 - Ports 80 and 443 open.
 
 It can share a server with other websites: it adds its own nginx files, backs up the rest first, and leaves them alone. If another nginx file already serves one of its domains, setup asks before taking that domain over.
+
+## How much it uses
+
+Measured with Ubuntu 24.04's packages: the disk sizes are what setup installs on a standard server (apt's "recommended" extras left out), and the memory is what the real programs use with pagepotter's settings. Other systems and bigger sites will differ a little.
+
+**Disk**
+
+| Part | Disk | Notes |
+|---|---|---|
+| pagepotter itself | 3 MB | the command, the editor and its libraries, with git's history |
+| nginx | 1.5 MB | |
+| PHP 8.3 | 23 MB | php-fpm and the command line |
+| certbot | 8.5 MB | |
+| git | 27 MB | only if the server doesn't have it yet |
+| *If you choose them:* | | |
+| the six PHP extensions | 20 MB | |
+| Python with Flask | 6 MB | plus the site's Python environment: 16 MB with packages on, next to nothing without |
+| composer | 6 MB | for PHP packages |
+| MariaDB | 185 MB | plus 113 MB of data before the first table |
+| *Grows with use:* | | |
+| config backups | under 1 MB | the newest 20 |
+| logs | small | four weeks, compressed |
+| file history | small | text files only: 20 versions each, and one a day for a month |
+
+So a PHP site with setup's defaults (the extensions and composer) takes about 60 MB, plus git if the server lacks it. MariaDB is the only big part.
+
+**Memory**
+
+| Part | Memory | Notes |
+|---|---|---|
+| nginx | 10 MB | one worker per CPU |
+| php-fpm | 7 MB | while nobody uses PHP |
+| the editor | 15 MB | per PHP process while someone edits, at most two; gone 30 seconds after the last request |
+| the site's PHP | 9 MB | per PHP process for a small page while visitors load PHP pages, at most four, each capped at 64 MB; gone 30 seconds later. The PHP extensions add a few MB to each process. |
+| Python app | 44 MB | if Python is on: the app, and the part that restarts it after a save; capped at 256 MB |
+| MariaDB | 100 MB | if you chose it, with its default settings |
+| *Only while they run:* | | |
+| `pagepotter` | 27 MB | during setup, update or status |
+| certbot | 45 MB | a few seconds, twice a day, when it checks the certificates |
+| package installs | 50 MB | with pip, more with composer; capped at 512 MB |
+
+When nobody is editing or visiting, nginx and php-fpm take about 16 MB together; while the learner edits a PHP site, about 40 MB. A server that already runs nginx or php-fpm for other sites shares them. Another learner on the same server adds only their own PHP processes while they work, and their Python app if they have one.
 
 ## Install
 
