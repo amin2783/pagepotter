@@ -1450,7 +1450,6 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .row.sel { background: var(--mark); }
 .row.active, .row.active.sel { background: var(--active); }
 .row.cut { opacity: .45; }
-.tree-note { padding: 1px 12px 7px 0; font-size: 12px; line-height: 1.4; color: var(--muted); cursor: default; }
 .row.drop { background: var(--active); box-shadow: inset 0 0 0 2px var(--accent); }
 .menu { position: fixed; width: auto; min-width: 210px; padding: 4px; }
 .menu-item { display: flex; width: 100%; justify-content: space-between; gap: 24px; border: 0; background: transparent;
@@ -1993,7 +1992,7 @@ const HINTS = [
   [/Undefined constant "?(\w+)"?/, (m) => m[1] + ' has no $ and no quotes, so PHP takes it for a constant. Text needs quotes; a variable needs a $.'],
   [/[Ff]ailed to open stream: No such file or directory/, 'The file isn\'t where the code looks for it. Paths count from the page that was opened; __DIR__ . \'/file.php\' always works.'],
   [/^open\(\) .*Permission denied/, 'The web server may not read this file. Files copied in some other way than the editor (SFTP, say) can have the wrong permissions: chmod 644 for files, 755 for folders.'],
-  [/Permission denied/, 'The site\'s code may read the site\'s files, but only change the ones in private/.'],
+  [/Permission denied/, 'The site\'s code may read the site\'s files, but it can only save files in the private/ folder: for example __DIR__ . \'/private/messages.txt\' in PHP. The folder shows in the file list once something is in it.'],
   [/readonly database|unable to open database file/, 'The site\'s code can only write in private/, so keep the database there: for example __DIR__ . \'/private/site.db\' in PHP.'],
   [/ModuleNotFoundError: No module named '([\w.]+)'/, (m) => 'Python can\'t find ' + m[1] + '. If it\'s a package, add its name to requirements.txt and save: it gets installed a few seconds later.'],
   [/IndentationError|TabError/, 'Python goes by the spaces at the start of lines: the lines of one block must start with the same number of them.'],
@@ -2110,6 +2109,10 @@ const parentOf = (p) => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
 const joinPath = (dir, name) => dir ? dir + '/' + name : name;
 const inside = (p, dir) => p === dir || p.startsWith(dir + '/');
 const isPrivate = (p) => !!CONFIG.private && inside(p, 'private');
+// private/ (where the site's code may write) stays out of the list while it's empty: until the
+// code saves something there, it's only one more thing to wonder about. Making a folder called
+// "private" shows it.
+let showPrivate = false;
 function itemAt(path) {
   let found = null;
   const walk = (items) => items.some((it) => (it.path === path && (found = it)) || (it.dir && walk(it.children)));
@@ -2134,6 +2137,7 @@ function renderTree() {
   shown = [];
   const addRows = (items, depth) => {
     for (const it of items) {
+      if (it.path === 'private' && CONFIG.private && !it.children.length && !showPrivate) continue;   // see showPrivate
       const row = document.createElement('div');
       row.className = 'row';
       row.setAttribute('role', 'treeitem');
@@ -2150,7 +2154,7 @@ function renderTree() {
       name.title = '/' + it.path;
       if (it.dir && it.path === 'private' && CONFIG.private) {
         name.textContent = 'private 🔒';
-        name.title = 'Visitors can\'t open this folder. The site\'s code can write here: keep its data (a SQLite database, say) in it.';
+        name.title = 'Visitors can\'t open this folder. It\'s where your site\'s code saves files, like a database or the messages from a form.';
       }
       const acts = document.createElement('span'); acts.className = 'acts';
       if (!it.dir) {
@@ -2175,10 +2179,7 @@ function renderTree() {
       row.ondragstart = (e) => dragStart(e, it);
       box.append(row);
       shown.push(it.path);
-      if (it.dir && open.has(it.path)) {
-        if (it.path === 'private' && CONFIG.private) box.append(privateNote(depth + 1));
-        addRows(it.children, depth + 1);
-      }
+      if (it.dir && open.has(it.path)) addRows(it.children, depth + 1);
     }
   };
   const top = document.createElement('div');
@@ -2193,18 +2194,6 @@ function renderTree() {
   box.scrollTop = scroll;
   paintSelection();
   $('where').textContent = 'New files go in: /' + cwd;
-}
-
-// What private/ is for, shown under the folder while it's open: the first thing anyone wonders.
-function privateNote(depth) {
-  const note = document.createElement('div');
-  note.className = 'tree-note';
-  note.dataset.path = 'private'; note.dataset.dir = '1';   // something dropped on the note goes into private/
-  note.style.paddingLeft = (8 + depth * 14 + 18) + 'px';
-  note.textContent = 'Visitors can\'t open this folder. It\'s the one place where your site\'s code can save files, '
-    + 'like a database or the messages from a form.';
-  note.oncontextmenu = (e) => { e.stopPropagation(); treeMenu(e, itemAt('private')); };
-  return note;
 }
 
 function select(paths, from = anchor) {
@@ -2279,6 +2268,13 @@ async function newItem(type, dir = cwd) {
   const what = type === 'dir' ? 'folder' : 'file';
   const name = prompt('Name of the new ' + what + ' in /' + dir + (type === 'dir' ? '' : '\n(for example: about.html, style.css, test.php)'), '');
   if (!name || !name.trim()) return;
+  if (type === 'dir' && joinPath(dir, name.trim()) === 'private' && CONFIG.private && exists('private')) {
+    showPrivate = true;   // it was there all along, only hidden while empty
+    open.add('private'); cwd = 'private'; store.set('open', [...open]);
+    renderTree();
+    setStatus('private/ is ready: visitors can\'t open it, and your site\'s code can save files in it', 'ok');
+    return;
+  }
   try {
     const r = await api('create', { path: joinPath(dir, name.trim()), type });
     if (dir) open.add(dir);
@@ -2844,13 +2840,13 @@ treeBox.addEventListener('dragover', (e) => {
   if (!ours && !e.dataTransfer.types.includes('Files')) return;
   e.preventDefault();
   e.dataTransfer.dropEffect = !ours || e.ctrlKey || (mac && e.altKey) ? 'copy' : 'move';
-  markDrop(folderOf(e.target.closest('.row, .tree-note')));
+  markDrop(folderOf(e.target.closest('.row')));
 });
 treeBox.addEventListener('dragleave', (e) => { if (!treeBox.contains(e.relatedTarget)) markDrop(null); });
 treeBox.addEventListener('dragend', () => markDrop(null));
 treeBox.addEventListener('drop', (e) => {
   e.preventDefault();
-  const dir = folderOf(e.target.closest('.row, .tree-note'));
+  const dir = folderOf(e.target.closest('.row'));
   markDrop(null);
   if (e.dataTransfer.types.includes(DRAG_TYPE)) {
     pasteInto(dir, JSON.parse(e.dataTransfer.getData(DRAG_TYPE) || '[]'), !(e.ctrlKey || (mac && e.altKey)));

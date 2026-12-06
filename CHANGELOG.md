@@ -1,10 +1,24 @@
 # Changelog
 
+## v0.6.1 (2026-12-06)
+
+- The file list leaves out `private/` while it's empty, and the note under it is gone: until the site's code saves something there, the folder was one more thing for a beginner to wonder about. It shows up as soon as something is in it, or when you make a folder called `private`. Hovering its name still explains it.
+- The hint for a "Permission denied" error says where the site's code can save files instead (`__DIR__ . '/private/...'`), and that the folder appears in the file list once something is in it.
+
 ## v0.6.0 (2026-12-06)
 
 - Typing help's presets are called Beginner, Intermediate and Pro (they were Plain, Helpers and Full; a saved choice stays as it was). The code is coloured in all of them, so the "Colours for the code" switch is gone.
 - The login page has a "Remember me for 30 days" tick, on by default. Unticked, the login ends when the browser closes, or 12 hours after the last visit. Logins from before stay remembered.
 - The Errors list leaves out visits pagepotter's own rules turn away ("access forbidden by rule"). Bots try `/.git/config`, `/.env` and the like on every website, and on a public site those lines could fill the whole list.
+
+### Known issues and limitations
+
+- The empty `private/` folder shows in the file list with a note under it, which confuses beginners who haven't written code that saves files yet.
+- Barely tested on a real server so far.
+- `pagepotter update` follows the main branch, not releases.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.5.0 (2026-12-05)
 

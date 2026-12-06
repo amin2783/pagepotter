@@ -5,7 +5,7 @@ Open the editor's address (for example `https://edit.example.com`) and log in. W
 ## The screen
 
 - **Top bar:** the pagepotter name (it opens the project page in a new tab), **Files** to show or hide the file list, the site's address and the open file, then **History**, **Save**, **Preview**, **Site ↗** and **Log out**.
-- **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to copy its path (⧉), rename (✎) or delete (✕) it, right-click it for everything else, and drag it onto a folder to move it there (see [Moving and copying files](#moving-and-copying-files)). **⤓ .zip** downloads the whole site. The folder **private 🔒** is for the site's data (see below).
+- **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to copy its path (⧉), rename (✎) or delete (✕) it, right-click it for everything else, and drag it onto a folder to move it there (see [Moving and copying files](#moving-and-copying-files)). **⤓ .zip** downloads the whole site. The folder **private 🔒** is for the site's data, and shows up once something is in it (see below).
 - **Middle: the code.** Under it, **Errors** lists what went wrong on the site, and **Typing help** sets how much the editor does for you.
 - **Right: the preview** (closed at first; open it with **Preview**). It shows the page on the real site and reloads every time you save. Drag the bar between code and preview to resize it. **Phone**, **Tablet** and **Laptop** show the page at that width (made smaller when the pane is narrower); **Fit** fills the pane. **Site ↗** opens the site in a new tab.
 
@@ -92,7 +92,7 @@ Each error says when it happened and, for the common ones, what it usually means
 
 ## The private folder and databases
 
-When the site runs PHP or Python, it has a folder called **private 🔒**. Visitors can't open it, and it's the only place the site's code may write files: keep a SQLite database there, or the messages a guestbook form saves.
+When the site runs PHP or Python, it has a folder called **private 🔒**. Visitors can't open it, and it's the only place the site's code may write files: keep a SQLite database there, or the messages a guestbook form saves. The file list leaves it out while it's empty, so it shows up once the code has saved something there (or when you make a folder called `private` yourself, to put a file in it by hand).
 
 Click a SQLite database (a `.db`, `.sqlite` or `.sqlite3` file) to look inside: its tables, how many rows each has, and a box for `SELECT` queries. The editor only looks; the site's code is what changes the database.
 

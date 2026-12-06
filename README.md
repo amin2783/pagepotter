@@ -119,7 +119,7 @@ sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 
 ## Status
 
-Version 0.6.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
+Version 0.6.1. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
 
 ## License
 
