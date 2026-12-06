@@ -23,13 +23,13 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Code
   - autocomplete for HTML, CSS, JavaScript and PHP, with the things beginners use first at the top
   - Ctrl+S saves in place and warns if the file was changed somewhere else in the meantime
   - a PHP syntax check on every save that highlights the line with the mistake, with a hint in plain English
-  - **typing help** from Plain (nothing happens on its own, like Notepad) to Full (suggestions and Emmet)
+  - **typing help** from Beginner (the editor types only what you type) to Pro (suggestions and Emmet)
   - **history**: every save keeps the version it replaces, and one click brings it back
   - **errors**: what the site's PHP and web server report, with hints for the common mistakes
   - a preview of the page next to the code, reloaded on every save, at full, phone, tablet or laptop width
   - a file list where you drag files into folders, or right-click to copy, paste, duplicate, rename or download them; paste a screenshot to upload it
   - copy a file's path or an `<img>` tag from the file list, and download the whole site as a `.zip`
-  - a login page that keeps a computer logged in for 30 days after its last visit
+  - a login page with "Remember me for 30 days", so a computer stays logged in (untick it on a shared computer)
 - **HTTPS** for both, from Let's Encrypt, renewed automatically.
 - **Isolation**: the learner's code runs as its own user, can only write in `private/`, and PHP can only see the site's folder. The editor can't touch anything outside it either.
 - **More than one learner** if you like: running setup again adds another site with its own editor.
@@ -119,7 +119,7 @@ sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 
 ## Status
 
-Version 0.5.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
+Version 0.6.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
 
 ## License
 

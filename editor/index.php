@@ -95,12 +95,14 @@ header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-sr
     . "frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
 
 // --- login --------------------------------------------------------------------------------
-// A login page and a signed cookie, so a computer stays logged in. The cookie runs out
-// SESSION_DAYS after the last visit; every visit renews it. login.json (written by the
-// pagepotter command) holds the username, a bcrypt hash of the password and a random
-// secret. The cookie's signature covers the password hash, so setting a new password
-// signs out every browser.
+// A login page and a signed cookie. With "Remember me" ticked (the default), the computer stays
+// logged in: the cookie runs out SESSION_DAYS after the last visit, and every visit renews it.
+// Without it, the cookie goes when the browser closes, and the server stops accepting it
+// SHORT_HOURS after the last visit. login.json (written by the pagepotter command) holds the
+// username, a bcrypt hash of the password and a random secret. The cookie's signature covers
+// the password hash, so setting a new password signs out every browser.
 const SESSION_DAYS = 30;
+const SHORT_HOURS  = 12;
 const RENEW_AFTER  = 600;   // seconds; re-issue the cookie at most this often
 const MAX_FAILS    = 10;    // wrong passwords allowed per IP address...
 const FAIL_WINDOW  = 900;   // ...in this many seconds
@@ -118,24 +120,32 @@ function login_config(): ?array
     return $ok ? $c : null;
 }
 
-function token_sig(array $c, string $user, int $exp): string
+/** How long a login lasts after the last visit, in seconds. */
+function login_lifetime(bool $remember): int
 {
-    return hash_hmac('sha256', "$user|$exp|{$c['hash']}", $c['secret']);
+    return $remember ? SESSION_DAYS * 86400 : SHORT_HOURS * 3600;
 }
 
-/** When a valid login cookie runs out (unix time), or 0 if it isn't valid. */
-function token_expiry(array $c, string $token): int
+function token_sig(array $c, string $user, int $exp, bool $remember): string
+{
+    return hash_hmac('sha256', "$user|$exp|{$c['hash']}" . ($remember ? '' : '|short'), $c['secret']);
+}
+
+/** A valid login cookie's [expiry (unix time), remember me], or null. Remembered logins are
+ *  "user.expiry.signature" (as before 0.6, so those cookies keep working); the others end in ".s". */
+function token_check(array $c, string $token): ?array
 {
     $p = explode('.', $token);
-    if (count($p) !== 3 || !ctype_digit($p[1])) {
-        return 0;
+    $remember = count($p) === 3;
+    if (!($remember || (count($p) === 4 && $p[3] === 's')) || !ctype_digit($p[1])) {
+        return null;
     }
     $user = base64_decode(strtr($p[0], '-_', '+/'), true);
     $exp = (int)$p[1];
-    if ($user !== $c['user'] || $exp < time() || $exp > time() + SESSION_DAYS * 86400 + 60) {
-        return 0;
+    if ($user !== $c['user'] || $exp < time() || $exp > time() + login_lifetime($remember) + 60) {
+        return null;
     }
-    return hash_equals(token_sig($c, $user, $exp), $p[2]) ? $exp : 0;
+    return hash_equals(token_sig($c, $user, $exp, $remember), $p[2]) ? [$exp, $remember] : null;
 }
 
 function set_login_cookie(string $value, int $expires): void
@@ -145,11 +155,13 @@ function set_login_cookie(string $value, int $expires): void
                                 'httponly' => true, 'samesite' => 'Lax']);
 }
 
-function issue_login_cookie(array $c): void
+/** A new login cookie; without $remember it is a browser-session cookie (no expiry date). */
+function issue_login_cookie(array $c, bool $remember): void
 {
-    $exp = time() + SESSION_DAYS * 86400;
+    $exp = time() + login_lifetime($remember);
     $user = rtrim(strtr(base64_encode($c['user']), '+/', '-_'), '=');
-    set_login_cookie($user . '.' . $exp . '.' . token_sig($c, $c['user'], $exp), $exp);
+    set_login_cookie($user . '.' . $exp . '.' . token_sig($c, $c['user'], $exp, $remember) . ($remember ? '' : '.s'),
+                     $remember ? $exp : 0);
 }
 
 /** Wrong passwords from this IP in the last FAIL_WINDOW seconds (after adding one, if $add). */
@@ -196,11 +208,12 @@ if (isset($_GET['logout'])) {
 
 $user = '';
 $loginError = '';
-$exp = token_expiry($login, (string)($_COOKIE[$COOKIE] ?? ''));
-if ($exp > 0) {
+$token = token_check($login, (string)($_COOKIE[$COOKIE] ?? ''));
+if ($token !== null) {
+    [$exp, $remember] = $token;
     $user = $login['user'];
-    if (time() - ($exp - SESSION_DAYS * 86400) > RENEW_AFTER) {
-        issue_login_cookie($login);   // another 30 days from now
+    if (time() - ($exp - login_lifetime($remember)) > RENEW_AFTER) {
+        issue_login_cookie($login, $remember);   // counted again from now
     }
 } elseif (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['login'])) {
     $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '');
@@ -214,7 +227,7 @@ if ($exp > 0) {
         $nameOk = hash_equals($login['user'], (string)($_POST['user'] ?? ''));
         $passOk = password_verify((string)($_POST['pass'] ?? ''), $login['hash']);   // always run: same timing
         if ($nameOk && $passOk) {
-            issue_login_cookie($login);
+            issue_login_cookie($login, !empty($_POST['remember']));
             header('Location: ./', true, 303);
             exit;
         }
@@ -239,6 +252,8 @@ function login_page(string $error): never
     $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
     $err = $error === '' ? '' : '<p class="err" role="alert">' . htmlspecialchars($error) . '</p>';
     $days = SESSION_DAYS;
+    // Ticked unless this is a failed try with it unticked.
+    $checked = isset($_POST['login']) && empty($_POST['remember']) ? '' : ' checked';
     $brand = brand_link(22);
     $icon = favicon_href();
     header('Content-Type: text/html; charset=utf-8');
@@ -270,7 +285,9 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 button { width: 100%; margin-top: 18px; font: inherit; font-weight: 600; padding: 9px; border: 0; border-radius: 6px;
          background: var(--accent); color: var(--accent-text); cursor: pointer; }
 .err { background: var(--err-bg); color: var(--err); border-radius: 6px; padding: 8px 10px; margin: 0 0 6px; font-size: 14px; }
-.note { color: var(--muted); font-size: 13px; margin: 14px 0 0; }
+.remember { display: flex; align-items: center; gap: 8px; margin: 14px 0 0; cursor: pointer; }
+.remember input { width: auto; margin: 0; accent-color: var(--accent); }
+.remember input:focus { outline-offset: 2px; }
 .pp-brand { display: inline-flex; align-items: center; gap: 7px; margin: 0 0 18px; color: var(--text); text-decoration: none;
             font-weight: 700; font-size: 15px; }
 .pp-brand:hover span { text-decoration: underline; text-underline-offset: 3px; }
@@ -288,8 +305,8 @@ button { width: 100%; margin-top: 18px; font: inherit; font-weight: 600; padding
   <input id="user" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
   <label for="pass">Password</label>
   <input id="pass" name="pass" type="password" autocomplete="current-password" required>
+  <label class="remember"><input type="checkbox" name="remember" value="1"$checked> Remember me for $days days</label>
   <button type="submit">Log in</button>
-  <p class="note">This computer stays logged in for $days days after your last visit.</p>
 </form>
 </body>
 </html>
@@ -834,7 +851,7 @@ function get_version(string $rel, string $id): never
 
 // --- settings -----------------------------------------------------------------------------
 // The typing-help choice, kept on the server so it follows the learner to any computer.
-const HELPER_FLAGS = ['lineNumbers', 'colors', 'indent', 'closeTags', 'closeBrackets', 'matching', 'emmet'];
+const HELPER_FLAGS = ['lineNumbers', 'indent', 'closeTags', 'closeBrackets', 'matching', 'emmet'];
 
 function load_settings(): array
 {
@@ -915,6 +932,9 @@ function parse_log(string $source, string $text): array
             $skip = !in_array($m[2], ['error', 'crit', 'alert', 'emerg'], true);   // not warnings and notices
             $msg = preg_replace(['/^\d+#\d+: (\*\d+ )?/', '/, (client|server|host|referrer|upstream): ("[^"]*"|[^,]*)/'],
                                 '', $m[3]);
+            // pagepotter's own deny rules (dotfiles, private/, vendor/, ...) at work: on a public
+            // site that is almost always a bot looking for /.git/config or /.env, not a mistake.
+            $skip = $skip || str_starts_with($msg, 'access forbidden by rule');
         }
         if (preg_match('/^pagepotter check [0-9a-f]+$/', $msg)) {
             $skip = true;   // left by "sudo pagepotter status", which checks that the log works
@@ -1295,11 +1315,10 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
     <div id="helpPanel" class="pop help-pop" hidden role="dialog" aria-label="Typing help">
       <div class="pop-title">Typing help</div>
       <div class="presets" id="presets">
-        <button data-preset="plain">Plain</button><button data-preset="helpers">Helpers</button><button data-preset="full">Full</button><button data-preset="custom">Custom</button>
+        <button data-preset="plain">Beginner</button><button data-preset="helpers">Intermediate</button><button data-preset="full">Pro</button><button data-preset="custom">Custom</button>
       </div>
       <p class="pop-note" id="presetNote"></p>
       <label><input type="checkbox" data-h="lineNumbers"> Line numbers</label>
-      <label><input type="checkbox" data-h="colors"> Colours for the code</label>
       <label><input type="checkbox" data-h="indent"> Indent new lines</label>
       <label><input type="checkbox" data-h="closeTags"> Close HTML tags</label>
       <label><input type="checkbox" data-h="closeBrackets"> Close brackets and quotes</label>
@@ -1489,7 +1508,6 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .db-result th { background: var(--hover); position: sticky; top: 0; }
 .db-result td.null { color: var(--muted); font-style: italic; }
 /* typing help "Colours" off: the code in one colour */
-.pp-plain span[class^="cm-"], .pp-plain span[class*=" cm-"] { color: inherit !important; font-weight: inherit !important; font-style: inherit !important; }
 
 .foot { display: flex; align-items: center; gap: 6px; padding: 2px 6px; min-height: 28px; background: var(--panel); border-top: 1px solid var(--line); }
 .foot-btn { border: 0; background: transparent; padding: 2px 8px; font-size: 12.5px; color: var(--muted); }
@@ -1523,7 +1541,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .pop label.sel { justify-content: space-between; }
 .pop select, .preview-bar select { font: inherit; font-size: 12.5px; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; }
 .presets { display: flex; gap: 4px; }
-.presets button { flex: 1; justify-content: center; padding: 3px 6px; font-size: 12.5px; }
+.presets button { flex: 1 1 auto; justify-content: center; padding: 3px 6px; font-size: 12.5px; }
 .versions { max-height: 50vh; overflow: auto; margin: 0 -6px; }
 .versions button { display: flex; width: 100%; justify-content: space-between; border: 0; background: transparent; padding: 5px 6px; font-size: 13px; }
 .versions .size { color: var(--muted); font-size: 12px; }
@@ -1641,18 +1659,19 @@ function dotClass(p, dir) {
 }
 
 // ---- typing help --------------------------------------------------------------------------
-// How much the editor does on its own. Beginners often learn best when it does nothing (Plain);
-// the choice is saved on the server, so it follows the learner to any computer.
+// How much the editor does on its own. Beginners often learn best when it types nothing for them;
+// the code is coloured in every preset. The choice is saved on the server, so it follows the
+// learner to any computer. (The keys plain/helpers/full are what settings.json stores.)
 const PRESETS = {
-  plain:   { lineNumbers: true, colors: false, indent: false, closeTags: false, closeBrackets: false, matching: false, suggest: 'off', emmet: false },
-  helpers: { lineNumbers: true, colors: true, indent: true, closeTags: true, closeBrackets: true, matching: true, suggest: 'off', emmet: false },
-  full:    { lineNumbers: true, colors: true, indent: true, closeTags: true, closeBrackets: true, matching: true, suggest: 'typing', emmet: true },
+  plain:   { lineNumbers: true, indent: false, closeTags: false, closeBrackets: false, matching: false, suggest: 'off', emmet: false },
+  helpers: { lineNumbers: true, indent: true, closeTags: true, closeBrackets: true, matching: true, suggest: 'off', emmet: false },
+  full:    { lineNumbers: true, indent: true, closeTags: true, closeBrackets: true, matching: true, suggest: 'typing', emmet: true },
 };
 const mac = /Mac|iPhone|iPad/.test(navigator.platform);
-const PRESET_NAMES = { plain: 'Plain', helpers: 'Helpers', full: 'Full', custom: 'Custom' };
+const PRESET_NAMES = { plain: 'Beginner', helpers: 'Intermediate', full: 'Pro', custom: 'Custom' };
 const PRESET_NOTES = {
-  plain: 'Like Notepad: the editor types only what you type. Good for learning the tags by heart.',
-  helpers: 'Colours, indenting, and closing tags and brackets for you.',
+  plain: 'The editor types only what you type. Good for learning the tags by heart.',
+  helpers: 'Indenting, and closing tags and brackets for you.',
   full: 'Everything: also suggestions while you type, and Emmet.',
   custom: 'Your own mix of the switches below.',
 };
@@ -1791,7 +1810,6 @@ function applyHelpers() {
   cm.setOption('matchBrackets', h.matching);
   cm.setOption('highlightSelectionMatches', h.matching ? { minChars: 2, delay: 150 } : false);   // other copies of the selected text
   cm.setOption('emmet', { mark: h.emmet, preview: h.emmet, markTagPairs: h.matching, autoRenameTags: h.matching && h.closeTags });
-  cm.getWrapperElement().classList.toggle('pp-plain', !h.colors);
   if (h.suggest === 'off' && cm.state.completionActive) cm.closeHint();
   $('helpBtn').textContent = 'Typing help: ' + PRESET_NAMES[h.preset];
   for (const b of document.querySelectorAll('#presets button')) b.setAttribute('aria-pressed', String(b.dataset.preset === h.preset));

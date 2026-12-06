@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.0 (2026-12-06)
+
+- Typing help's presets are called Beginner, Intermediate and Pro (they were Plain, Helpers and Full; a saved choice stays as it was). The code is coloured in all of them, so the "Colours for the code" switch is gone.
+- The login page has a "Remember me for 30 days" tick, on by default. Unticked, the login ends when the browser closes, or 12 hours after the last visit. Logins from before stay remembered.
+- The Errors list leaves out visits pagepotter's own rules turn away ("access forbidden by rule"). Bots try `/.git/config`, `/.env` and the like on every website, and on a public site those lines could fill the whole list.
+
 ## v0.5.0 (2026-12-05)
 
 - Moving and copying files: drag files and folders onto a folder to move them (hold Ctrl, or Option on a Mac, to copy), or right-click for New file, New folder, Upload here, Cut, Copy, Paste, Duplicate, Rename, Copy path, Open on the site, Download, Download as .zip and Delete. Ctrl+click and Shift+click select several. In the file list, Ctrl+C, Ctrl+X, Ctrl+V, Delete and F2 work too. A copy whose name is taken gets "copy" added; a move never replaces anything.
@@ -12,6 +18,17 @@
 - Setup installs packages without apt's "recommended" extras: Python with Flask takes 6 MB instead of 36 (no Babel translations, no cryptography), certbot and MariaDB a little less. composer gets `unzip`, which it needs, and leaves out `require-dev` packages.
 - The README says how much disk and memory each part takes, measured with Ubuntu 24.04's packages and the real programs.
 - Four more files from CodeMirror 5.65.18 are bundled for this: the Sublime key map (for its multi-cursor and line commands; the keys themselves are VS Code's), folding, and match highlighting.
+
+### Known issues and limitations
+
+- Bots probing the site for `/.git/config`, `/.env` and similar files fill the Errors list with "access forbidden by rule" lines, up to the 200 it shows, hiding the learner's own errors.
+- The Plain typing-help preset also switches off the colours for the code.
+- The editor always keeps a computer logged in for 30 days; on a shared computer the only way out is Log out.
+- Barely tested on a real server: mostly in a sandbox with stand-ins for nginx, php-fpm, certbot, systemd and MariaDB, and in a headless browser.
+- `pagepotter update` follows the main branch, not releases.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.4.0 (2026-12-05)
 

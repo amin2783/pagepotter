@@ -1,6 +1,6 @@
 # Using the editor
 
-Open the editor's address (for example `https://edit.example.com`) and log in. A computer stays logged in for 30 days after its last visit; every visit renews that.
+Open the editor's address (for example `https://edit.example.com`) and log in. With **Remember me for 30 days** ticked (it is, unless you untick it), the computer stays logged in for 30 days after its last visit, and every visit renews that. On a shared computer, untick it: the login then ends when the browser closes (or 12 hours after the last visit).
 
 ## The screen
 
@@ -32,10 +32,9 @@ On a Mac, use Cmd instead of Ctrl.
 
 **Typing help**, at the bottom right, sets how much the editor does on its own:
 
-| | Plain | Helpers | Full |
+| | Beginner | Intermediate | Pro |
 |---|---|---|---|
 | Line numbers | on | on | on |
-| Colours for the code | off | on | on |
 | Indent new lines | off | on | on |
 | Close HTML tags | off | on | on |
 | Close brackets and quotes | off | on | on |
@@ -43,11 +42,11 @@ On a Mac, use Cmd instead of Ctrl.
 | Suggestions | off | off | while typing |
 | Emmet | off | off | on |
 
-**Plain** is like Notepad: the editor types only what you type, a good way to learn the tags by heart. **Full** is where it starts. Change any switch and it becomes **Custom**; suggestions can also come only when you press Ctrl+Space. Line numbers can be switched off in Custom, but errors name a line, so they help. The choice is saved on the server, so it's the same on every computer.
+The code is coloured in all of them. **Beginner** types only what you type, a good way to learn the tags by heart. **Pro** is where it starts. Change any switch and it becomes **Custom**; suggestions can also come only when you press Ctrl+Space. Line numbers can be switched off in Custom, but errors name a line, so they help. The choice is saved on the server, so it's the same on every computer.
 
 ## Emmet
 
-With Emmet on (Typing help: Full), type an abbreviation and press Tab:
+With Emmet on (Typing help: Pro), type an abbreviation and press Tab:
 
 | Type | You get |
 |---|---|
@@ -87,7 +86,7 @@ Renaming a file takes its history along. Deleting one keeps its history: make a 
 
 ## Errors
 
-When the site's PHP, Python or the web server runs into a problem, it shows up under **Errors**, newest first, along with what package installs and `print()` say. After the preview reloads, the button shows how many are new. This is where to look when a page stays blank or says "500 Internal Server Error".
+When the site's PHP, Python or the web server runs into a problem, it shows up under **Errors**, newest first, along with what package installs and `print()` say. After the preview reloads, the button shows how many are new. This is where to look when a page stays blank or says "500 Internal Server Error". Visits that pagepotter turns away on purpose aren't listed: bots try addresses like `/.git/config` or `/.env` on every website, and the server refuses them.
 
 Each error says when it happened and, for the common ones, what it usually means in plain English. Click one that names a file and line to jump there. **Clear** hides the ones listed now.
 
