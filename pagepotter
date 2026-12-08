@@ -1504,7 +1504,7 @@ def checks(L, login=None, mark=None):
         ok('the login page shows')
     else:
         bad(f"the login page didn't show: {body[:200]}")
-    status, _, _ = fetch(editor, '/assets/monaco-0.58.0/monaco.js')
+    status, _, _ = fetch(editor, '/assets/monaco-0.58.0-2/monaco.js')
     if status == 200:
         ok("the editor's libraries are served")
     else:

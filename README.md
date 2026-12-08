@@ -7,7 +7,7 @@ A small website and an in-browser code editor on your own server, for people lea
   <img alt="The pagepotter editor: file list on the left, HTML in the middle, the live page on the right" src="docs/screenshot-light.png">
 </picture>
 
-pagepotter turns a cheap VPS into a real website plus a simple editor for it. The learner opens the editor in a browser, writes HTML, CSS, PHP or Python, presses Ctrl+S, and the change is live on a real domain. Nothing to install on their computer, no FTP, no build step.
+pagepotter turns a cheap VPS into a real website plus a simple editor for it. The learner opens the editor in a browser, writes HTML, CSS, JavaScript, PHP or Python, presses Ctrl+S, and the change is live on a real domain. Nothing to install on their computer, no FTP, no build step.
 
 It is meant to stay small. The editor is one PHP file and a bundled copy of Monaco, the code editor inside VS Code; setup is one Python file that needs nothing beyond what certbot already installs.
 
@@ -18,7 +18,7 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Mona
 - **Packages** listed in `composer.json` or `requirements.txt`, installed a few seconds after the list is saved.
 - **The editor** at `https://edit.example.com`:
   - a file list with new file, new folder, rename/move, delete and upload (or drag files onto it)
-  - [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, for HTML, CSS, PHP and Python: colours, indenting, closing tags and brackets, search with Ctrl+F, and VS Code's keys
+  - [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, in GitHub's light and dark colours, for HTML, CSS, JavaScript, PHP, Python, JSON, Markdown, SQL and SVG: colours, indenting, closing tags and brackets, search with Ctrl+F, and VS Code's keys
   - [Emmet](https://emmet.io): type `ul>li*3`, press Tab
   - suggestions for HTML, CSS and PHP while typing
   - Ctrl+S saves in place and warns if the file was changed somewhere else in the meantime
@@ -121,8 +121,8 @@ sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 
 ## Status
 
-Version 0.7.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
+Version 0.8.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
 
 ## License
 
-[MIT](LICENSE). The bundled [Monaco editor](https://github.com/microsoft/monaco-editor), [Emmet](https://github.com/emmetio/emmet) and [emmet-monaco-es](https://github.com/troy351/emmet-monaco-es) are MIT licensed too; their license files are next to them in `editor/assets/`, and `tools/build-monaco.sh` shows how that copy was made.
+[MIT](LICENSE). The bundled [Monaco editor](https://github.com/microsoft/monaco-editor), [Emmet](https://github.com/emmetio/emmet), [emmet-monaco-es](https://github.com/troy351/emmet-monaco-es) and the colours of [GitHub's VS Code theme](https://github.com/primer/github-vscode-theme) are MIT licensed too; their license files are next to them in `editor/assets/`, and `tools/build-monaco.sh` shows how that copy was made.

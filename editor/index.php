@@ -1240,7 +1240,7 @@ $config = json_encode(['site' => $SITE, 'user' => $user, 'version' => $VERSION, 
                        'logs' => (bool)$LOGS] + $FEATURES,
                       JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
 $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
-$monaco = 'assets/monaco-0.58.0';   // bundled (tools/build-monaco.sh); nginx serves assets/ with a long cache
+$monaco = 'assets/monaco-0.58.0-2';   // bundled (tools/build-monaco.sh); nginx serves assets/ with a long cache
 ?>
 <!doctype html>
 <html lang="en">
@@ -1586,13 +1586,18 @@ const timeNow = () => new Date().toLocaleTimeString([], { hour: '2-digit', minut
 // ---- file types ---------------------------------------------------------------------------
 const ext = (p) => { const m = /\.([^./]+)$/.exec(p); return m ? m[1].toLowerCase() : ''; };
 const isPage = (p) => ['html', 'htm', 'php'].includes(ext(p));
-// The editor knows four languages: HTML, CSS, PHP and Python. Other text files open as plain text.
+// The languages a beginner's site uses. Other text files open as plain text.
 function languageFor(p) {
   switch (ext(p)) {
     case 'html': case 'htm': return 'html';
     case 'php': case 'phtml': return 'php';
     case 'css': return 'css';
     case 'py': return 'python';
+    case 'js': case 'mjs': return 'javascript';
+    case 'json': return 'json';
+    case 'md': return 'markdown';
+    case 'sql': return 'sql';
+    case 'svg': case 'xml': return 'xml';
     default: return 'plaintext';
   }
 }
@@ -1630,15 +1635,16 @@ function helpersFrom(saved) {
 let helpers = helpersFrom(CONFIG.settings && CONFIG.settings.helpers);
 
 // ---- editor -------------------------------------------------------------------------------
-// Monaco, the editor inside VS Code, with its own keys and its own indenting (4 spaces, or what
-// the file already uses). pagepotter adds only what it lacks: closing HTML tags as they're
+// Monaco, the editor inside VS Code, in GitHub's light or dark colours (built into the bundle by
+// tools/build-monaco.sh), with its own keys and its own indenting (4 spaces, or what the file
+// already uses). pagepotter adds only what it lacks: closing HTML tags as they're
 // typed, HTML suggestions and Enter between tags in .php files, and the PHP words.
 const dark = matchMedia('(prefers-color-scheme: dark)');
 const editor = monaco.editor.create($('editor'), {
-  model: null, theme: dark.matches ? 'vs-dark' : 'vs', automaticLayout: true, fixedOverflowWidgets: true,
+  model: null, theme: dark.matches ? 'github-dark' : 'github-light', automaticLayout: true, fixedOverflowWidgets: true,
   wordWrap: store.get('wrap', true) ? 'on' : 'off', minimap: { enabled: false },
 });
-dark.addEventListener('change', (e) => monaco.editor.setTheme(e.matches ? 'vs-dark' : 'vs'));
+dark.addEventListener('change', (e) => monaco.editor.setTheme(e.matches ? 'github-dark' : 'github-light'));
 
 function toggleWrap() {
   const on = editor.getOption(monaco.editor.EditorOption.wordWrap) !== 'on';

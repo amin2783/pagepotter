@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.8.0 (2026-12-08)
+
+- More languages: JavaScript, JSON, Markdown, SQL and SVG/XML files get colours too (so does JavaScript inside `<script>`), and JSON files show their mistakes as you type. JavaScript gets colours and the words already in the file as suggestions, but not VS Code's full JavaScript helper: measured in Chrome, that helper alone takes about 95 MB of the browser's memory; the colours take about 3 MB.
+- The code is in GitHub's colours: GitHub Light or GitHub Dark, following the computer's setting. They're made from GitHub's own VS Code theme when Monaco is bundled.
+
 ## v0.7.0 (2026-12-08)
 
 - The editor is [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, instead of CodeMirror 5. It knows four languages: HTML, CSS, PHP and Python. Other text files (JavaScript, JSON, plain text) open without colours or help.
@@ -9,6 +14,17 @@
 - Emmet abbreviations show at the top of the suggestions; Tab or Enter expands them. Emmet's other actions (wrap with an abbreviation, remove a tag, and so on) are gone.
 - The keys are VS Code's; F1 lists every command with its keys.
 - The browser downloads more the first time: about 1.5 MB instead of about 0.2 MB (compressed), then keeps it until the next update. `tools/build-monaco.sh` makes the bundled copy; servers never run it.
+
+### Known issues and limitations
+
+- JavaScript, JSON, Markdown and SQL files open as plain text, and code inside `<script>` isn't coloured.
+- Emmet's actions beyond expanding an abbreviation (wrap, remove a tag, and so on) are gone with CodeMirror.
+- The first visit downloads about 1.5 MB (compressed). Monaco isn't made for typing on phones.
+- Barely tested on a real server so far.
+- `pagepotter update` follows the main branch, not releases.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.6.2 (2026-12-08)
 

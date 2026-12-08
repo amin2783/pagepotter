@@ -6,7 +6,7 @@ Open the editor's address (for example `https://edit.example.com`) and log in. W
 
 - **Top bar:** the pagepotter name (it opens the project page in a new tab), **Files** to show or hide the file list, the site's address and the open file, then **History**, **Save**, **Preview**, **Site ↗** and **Log out**.
 - **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to copy its path (⧉), rename (✎) or delete (✕) it, right-click it for everything else, and drag it onto a folder to move it there (see [Moving and copying files](#moving-and-copying-files)). **⤓ .zip** downloads the whole site. The folder **private 🔒** is for the site's data, and shows up once something is in it (see below).
-- **Middle: the code**, in [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code. It knows HTML, CSS, PHP and Python; other text files (JavaScript, JSON, plain text) open without colours or help. Under it, **Errors** lists what went wrong on the site, and **Typing help** sets how much the editor does for you.
+- **Middle: the code**, in [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, with GitHub's light or dark colours (whichever the computer uses). It knows HTML, CSS, JavaScript, PHP, Python, JSON, Markdown, SQL and SVG; other text files open without colours. Under it, **Errors** lists what went wrong on the site, and **Typing help** sets how much the editor does for you.
 - **Right: the preview** (closed at first; open it with **Preview**). It shows the page on the real site and reloads every time you save. Drag the bar between code and preview to resize it. **Phone**, **Tablet** and **Laptop** show the page at that width (made smaller when the pane is narrower); **Fit** fills the pane. **Site ↗** opens the site in a new tab.
 
 Pictures, PDFs and other files that aren't text open in the preview. For a picture, the status line shows its size in pixels.
@@ -69,7 +69,8 @@ With suggestions on, a list appears while typing:
 - in HTML (also in `.php` files), tag names, attributes and their values, and the closing tag after `</`
 - in CSS, property names and values
 - in PHP code, common functions, and the variables already used in the file
-- in Python, the words already used in the file
+- in Python and JavaScript, the words already used in the file
+- in JSON (`composer.json`, say), mistakes are underlined as you type
 
 Hovering a tag or a CSS property shows what it does. Ctrl+Space opens the list by hand, unless suggestions are off.
 
