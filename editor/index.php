@@ -1788,10 +1788,17 @@ const KEYS = {
 
 // ---- editor -------------------------------------------------------------------------------
 const dark = matchMedia('(prefers-color-scheme: dark)');
+// Typing ">" closes the tag. For these, the closing tag goes two lines down with the cursor on an
+// indented line between, because they hold other tags; the rest (h1, p, li, a, ...) stay on one
+// line. CodeMirror's own list is from HTML 4: it splits h1 and p but not section or nav.
+const CLOSE_TAGS = { whenOpening: true, whenClosing: true, indentTags: [
+  'html', 'head', 'body', 'div', 'header', 'nav', 'main', 'section', 'article', 'aside', 'footer',
+  'ul', 'ol', 'dl', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'form', 'fieldset', 'select', 'figure',
+  'details', 'blockquote', 'style', 'svg', 'video', 'audio', 'picture', 'noscript', 'template'] };
 const cm = CodeMirror($('editor'), {
   value: '', mode: 'text/plain', theme: dark.matches ? 'material-darker' : 'default',
   lineNumbers: true, lineWrapping: store.get('wrap', true), indentUnit: 2, tabSize: 2, indentWithTabs: false,
-  styleActiveLine: true, matchBrackets: true, autoCloseBrackets: true, autoCloseTags: true,
+  styleActiveLine: true, matchBrackets: true, autoCloseBrackets: true, autoCloseTags: CLOSE_TAGS,
   readOnly: 'nocursor',
   emmet: { mark: true, preview: true, markTagPairs: true, autoRenameTags: true },
   configureMouse: mouseKeys,
@@ -1804,7 +1811,7 @@ function applyHelpers() {
   cm.setOption('lineNumbers', h.lineNumbers);
   cm.setOption('smartIndent', h.indent);
   cm.setOption('electricChars', h.indent);
-  cm.setOption('autoCloseTags', h.closeTags);
+  cm.setOption('autoCloseTags', h.closeTags ? CLOSE_TAGS : false);
   cm.setOption('autoCloseBrackets', h.closeBrackets);
   cm.setOption('matchBrackets', h.matching);
   cm.setOption('highlightSelectionMatches', h.matching ? { minChars: 2, delay: 150 } : false);   // other copies of the selected text

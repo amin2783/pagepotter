@@ -1,9 +1,22 @@
 # Changelog
 
+## v0.6.2 (2026-12-08)
+
+- Closing HTML tags: tags that hold other tags (`section`, `header`, `nav`, `main`, `footer`, `ul`, `table`, `form`, `div`, ...) get their closing tag two lines down, with the cursor on an indented line between. Tags that hold text (`h1` to `h6`, `p`, `li`, `a`, `button`, ...) stay on one line. CodeMirror's own list dates from HTML 4: it split `h1` and `p` but not `section` or `nav`.
+
 ## v0.6.1 (2026-12-06)
 
 - The file list leaves out `private/` while it's empty, and the note under it is gone: until the site's code saves something there, the folder was one more thing for a beginner to wonder about. It shows up as soon as something is in it, or when you make a folder called `private`. Hovering its name still explains it.
 - The hint for a "Permission denied" error says where the site's code can save files instead (`__DIR__ . '/private/...'`), and that the folder appears in the file list once something is in it.
+
+### Known issues and limitations
+
+- Closing an HTML tag puts `h1`, `p` and `button` on three lines but keeps `section`, `nav`, `header` and `footer` on one.
+- Barely tested on a real server so far.
+- `pagepotter update` follows the main branch, not releases.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.6.0 (2026-12-06)
 
