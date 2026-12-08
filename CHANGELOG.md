@@ -1,8 +1,20 @@
 # Changelog
 
+## v0.10.2 (2026-12-08)
+
+- **⤓ .zip** and **Backups** moved to the bottom of the file list, and the tips there are folded behind a **Tips** button (closed at first). The list of files gets the room.
+- The editor remembers whether the file list was hidden with **Files**, and whether the tips are open, in that browser.
+
 ## v0.10.1 (2026-12-08)
 
 - Setup's yes/no questions take only y, yes, n or no (or Enter for the default) and ask again otherwise. Before, anything that wasn't a "y" counted as no, so a typo at "Go ahead?" quietly cancelled setup. Ctrl+D at any question stops the command with a short message instead of taking the default (or, at the password, a Python error), and characters the terminal sends garbled are asked again.
+
+### Known issues and limitations
+
+- The tips under the file list are always shown and take room from the list; hiding the list with **Files** is forgotten on reload.
+- The server needs a public IP address; there's no tunnel for servers behind NAT.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- One editor login, and no two-factor login.
 
 ## v0.10.0 (2026-12-08)
 

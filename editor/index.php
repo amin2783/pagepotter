@@ -1538,13 +1538,17 @@ $monaco = 'assets/monaco-0.58.0-2';   // bundled (tools/build-monaco.sh); nginx 
       <button id="newDirBtn" title="New folder in the selected folder">+ Folder</button>
       <button id="uploadBtn" title="Upload images or other files (or drag them onto the list)">Upload</button>
       <button id="refreshBtn" title="Reload the file list">↻</button>
-      <a id="zipBtn" class="btn" href="?download=zip" download title="Download the whole site as a .zip file">⤓ .zip</a>
-      <button id="backupBtn" hidden aria-expanded="false" title="The site as it was on each of the last 7 nights: get a file back">Backups</button>
       <div class="where" id="where"></div>
       <input type="file" id="uploadInput" multiple hidden>
     </div>
     <div class="tree" id="tree" role="tree"></div>
-    <div class="side-hint" id="sideHint"></div>
+    <div class="side-hint" id="sideHint" hidden></div>
+    <div class="side-foot">
+      <a id="zipBtn" class="btn" href="?download=zip" download title="Download the whole site as a .zip file">⤓ .zip</a>
+      <button id="backupBtn" hidden aria-expanded="false" title="The site as it was on each of the last 7 nights: get a file back">Backups</button>
+      <span class="grow"></span>
+      <button id="tipsBtn" class="foot-btn" aria-expanded="false" title="Show or hide the keys worth knowing">Tips</button>
+    </div>
   </aside>
   <section class="editor-wrap" id="editorWrap">
     <div class="code-area">
@@ -1709,6 +1713,9 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .acts button { border: 0; background: transparent; padding: 0 5px; font-size: 13px; color: var(--muted); height: 22px; }
 .acts button:hover { color: var(--text); background: var(--line); }
 .side-hint { padding: 8px 10px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }
+.side-hint[hidden] { display: none; }
+.side-foot { display: flex; align-items: center; gap: 6px; padding: 2px 6px; min-height: 28px; border-top: 1px solid var(--line); }
+.side-foot button, .side-foot .btn { padding: 1px 8px; font-size: 12.5px; }
 
 .editor-wrap { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; }
 .code-area { flex: 1; min-height: 0; position: relative; }
@@ -1739,6 +1746,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .foot { display: flex; align-items: center; gap: 6px; padding: 2px 6px; min-height: 28px; background: var(--panel); border-top: 1px solid var(--line); }
 .foot-btn { border: 0; background: transparent; padding: 2px 8px; font-size: 12.5px; color: var(--muted); }
 .foot-btn:hover:not(:disabled), .foot-btn[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.side-foot .foot-btn { padding: 2px 8px; font-size: 12.5px; }
 .foot-btn.has-new { color: var(--err); font-weight: 600; }
 .count:empty { display: none; }
 .drawer { height: 34%; min-height: 120px; display: flex; flex-direction: column; background: var(--panel); border-top: 1px solid var(--line); }
@@ -2691,9 +2699,10 @@ function togglePop(pop, btn) {
   if (opening) { pop.hidden = false; btn.setAttribute('aria-expanded', 'true'); }
   return opening;
 }
-function placeBelow(pop, btn) {
+function placeBelow(pop, btn) {   // or above it, when there's no room below
   const r = btn.getBoundingClientRect();
-  pop.style.top = (r.bottom + 6) + 'px';
+  const below = r.bottom + 6, room = innerHeight - below - 8;
+  pop.style.top = (pop.offsetHeight > room && r.top > room ? Math.max(8, r.top - 6 - pop.offsetHeight) : below) + 'px';
   pop.style.left = Math.max(8, Math.min(innerWidth - pop.offsetWidth - 8, r.right - pop.offsetWidth)) + 'px';
 }
 document.addEventListener('mousedown', (e) => { if (!e.target.closest('.pop, #helpBtn, #historyBtn, #backupBtn')) closePops(); });
@@ -3111,10 +3120,22 @@ new ResizeObserver(layoutFrame).observe($('frameBox'));
 $('saveBtn').onclick = () => save();
 $('previewBtn').onclick = () => showPreview($('preview').hidden);
 $('reloadBtn').onclick = reloadPreview;
+// The file list and the tips under it stay as they were left (in this browser).
+function showSide(on) {
+  $('side').classList.toggle('hidden', !on);
+  $('sideBtn').setAttribute('aria-pressed', String(on));
+}
 $('sideBtn').onclick = () => {
-  const hide = !$('side').classList.toggle('hidden');
-  $('sideBtn').setAttribute('aria-pressed', String(hide));
+  const on = $('side').classList.contains('hidden');
+  showSide(on);
+  store.set('side', on);
 };
+function showTips(on) {
+  $('sideHint').hidden = !on;
+  $('tipsBtn').setAttribute('aria-expanded', String(on));
+}
+$('tipsBtn').onclick = () => { const on = $('sideHint').hidden; showTips(on); store.set('tips', on); };
+showTips(store.get('tips', false));
 $('newFileBtn').onclick = () => newItem('file');
 $('newDirBtn').onclick = () => newItem('dir');
 $('refreshBtn').onclick = loadTree;
@@ -3182,7 +3203,7 @@ document.addEventListener('keydown', (e) => {
   if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); quickOpen(); }
 });
 addEventListener('beforeunload', (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ''; } });
-if (matchMedia('(max-width: 760px)').matches) { $('side').classList.add('hidden'); $('sideBtn').setAttribute('aria-pressed', 'false'); }
+showSide(store.get('side', true) && !matchMedia('(max-width: 760px)').matches);   // phones: closed at first
 
 (async () => {
   await loadTree();

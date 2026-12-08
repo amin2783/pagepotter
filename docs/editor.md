@@ -4,8 +4,8 @@ Open the editor's address (for example `https://edit.example.com`) and log in. W
 
 ## The screen
 
-- **Top bar:** the pagepotter name (it opens the project page in a new tab), **Files** to show or hide the file list, the site's address and the open file, then **History**, **Save**, **Preview**, **Site ↗** and **Log out**.
-- **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to copy its path (⧉), rename (✎) or delete (✕) it, right-click it for everything else, and drag it onto a folder to move it there (see [Moving and copying files](#moving-and-copying-files)). **⤓ .zip** downloads the whole site. The folder **private 🔒** is for the site's data, and shows up once something is in it (see below).
+- **Top bar:** the pagepotter name (it opens the project page in a new tab), **Files** to show or hide the file list (the editor remembers which), the site's address and the open file, then **History**, **Save**, **Preview**, **Site ↗** and **Log out**.
+- **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to copy its path (⧉), rename (✎) or delete (✕) it, right-click it for everything else, and drag it onto a folder to move it there (see [Moving and copying files](#moving-and-copying-files)). At the bottom of the list, **⤓ .zip** downloads the whole site, **Backups** lists the nightly copies (see [Backups](#backups)), and **Tips** shows the keys worth knowing. The folder **private 🔒** is for the site's data, and shows up once something is in it (see below).
 - **Middle: the code**, in [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, with GitHub's light or dark colours (whichever the computer uses). It knows HTML, CSS, JavaScript, PHP, Python, JSON, Markdown, SQL and SVG; other text files open without colours. Under it, **Errors** lists what went wrong on the site, **Theme** switches between light, dark and auto (like the computer), and **Typing help** sets how much the editor does for you.
 - **Right: the preview** (closed at first; open it with **Preview**). It shows the page on the real site and reloads every time you save. Drag the bar between code and preview to resize it. **Phone**, **Tablet** and **Laptop** show the page at that width (made smaller when the pane is narrower); **Fit** fills the pane. **Site ↗** opens the site in a new tab.
 
@@ -93,7 +93,7 @@ Renaming a file takes its history along. Deleting one keeps its history: make a 
 
 ## Backups
 
-Every night the server copies the whole site, and keeps the last 7 copies. **Backups**, next to **⤓ .zip**, lists them by day:
+Every night the server copies the whole site, and keeps the last 7 copies. **Backups**, at the bottom of the file list, lists them by day:
 
 - **Open** shows the files in that copy. Type part of a name to find one, then **Put back** copies it into the site as it was that day. That also brings back a file that was deleted, or a picture that got replaced. If the file is there now, a text file's current content goes to its History first, so that can come back too.
 - **⤓ .zip** downloads the whole copy.
