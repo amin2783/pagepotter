@@ -11,6 +11,9 @@ Run it as root:
   sudo pagepotter uninstall   remove a learner's editor and site; the site's files are never deleted
   sudo pagepotter apply       set everything up again from the last answers, without questions
 
+Every night, a timer copies each site's files to /var/backups/pagepotter-sites/ (the last 7 days),
+where the site's editor can show them and put files back.
+
 With more than one learner on the server, setup, password and uninstall ask which site, or take
 its domain: sudo pagepotter password example.com
 
@@ -52,6 +55,9 @@ DISABLED_DIR = CONF_DIR + '/disabled'     # nginx files pagepotter took over, ke
 DISABLED_LIST = DISABLED_DIR + '/list.json'
 BACKUP_DIR = '/var/backups/pagepotter'
 KEEP_BACKUPS = 20
+SITE_BACKUP_DIR = '/var/backups/pagepotter-sites'   # a copy of each site's files every night, one folder per learner
+KEEP_SITE_BACKUPS = 7
+BACKUP_UNIT = 'pagepotter-backup'
 ACME_ROOT = '/var/www/pagepotter-acme'
 LE_DIR = '/etc/letsencrypt'
 NGX_AVAIL = '/etc/nginx/sites-available'
@@ -73,7 +79,7 @@ ANSWER_KEYS = ['SITE_DOMAIN', 'EDITOR_DOMAIN', 'SITE_ROOT', 'OWNER', 'PHP', 'PHP
                'PACKAGES', 'MARIADB', 'INDEXABLE']
 SUPPORTED_OS = {('ubuntu', '24.04'), ('ubuntu', '26.04'), ('debian', '12'), ('debian', '13')}
 OUR_POOL = re.compile(r'pagepotter(-\d+)?-(editor|site)\.conf')
-OUR_UNIT = re.compile(r'pagepotter(-\d+)?-(python\.service|packages\.service|packages\.path)')
+OUR_UNIT = re.compile(r'pagepotter(-\d+)?-(python\.service|packages\.service|packages\.path)|pagepotter-backup\.(service|timer)')
 
 # --- output and questions ------------------------------------------------------------------
 if sys.stdout.isatty():
@@ -288,6 +294,7 @@ class Learner:
         self.python_unit = f'{p}-python.service'
         self.python_sock = f'/run/{p}-python/app.sock'
         self.packages_unit = f'{p}-packages'    # .path watches the package lists, .service installs them
+        self.backups = f'{SITE_BACKUP_DIR}/{p}'   # the nightly copies of the site; its editor may read them
         self.a = load_answers(self)
 
     def domains(self):
@@ -759,7 +766,7 @@ server {
 
 EDITOR_POOL = '''; The pagepotter editor for https://{{DOMAIN}} (written by pagepotter; changes here get lost).
 ; It runs as {{OWNER}}, the owner of the site's files, and can only open the site folder, its
-; own code, its settings, its state and the site's logs.
+; own code, its settings, its state, the site's logs and the nightly copies of the site.
 [{{NAME}}]
 user = {{OWNER}}
 group = {{GROUP}}
@@ -920,6 +927,55 @@ Description=pagepotter: watch the package lists of https://{{DOMAIN}}
 
 [Install]
 WantedBy=multi-user.target
+'''
+
+# A copy of every site's files each night. It runs as root (only root can read private/ of every
+# site), but may only write in the backup folder. The copies are readable by the site's editor
+# (its group, from the folder), which can put files back from them.
+BACKUP_SERVICE = '''# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.
+[Unit]
+Description=pagepotter: copy the sites' files to {{DIR}}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {{CODE}}/pagepotter backup-sites
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={{DIR}}
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0027
+LockPersonality=yes
+'''
+
+BACKUP_TIMER = '''# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.
+[Unit]
+Description=pagepotter: copy the sites' files every night
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 '''
 
 FIRST_PAGE = '''<!doctype html>
@@ -1189,7 +1245,7 @@ def php_pools(learners, v, groups):
         a = L.a
         logs = [L.logs[k] for k in ('php', 'nginx', 'python', 'packages')]
         basedir = ':'.join([a['SITE_ROOT'], CODE_DIR + '/editor', L.editor_conf, L.login_file, L.state_dir,
-                            L.editor_tmp, *logs])
+                            L.editor_tmp, L.backups, *logs])
         write(f'{pool_dir}/{L.prefix}-editor.conf', fill(
             EDITOR_POOL, NAME=L.prefix + '-editor', DOMAIN=a['EDITOR_DOMAIN'], OWNER=a['OWNER'], GROUP=groups[L.n],
             SOCK=L.editor_sock, CONF_DIR=L.conf_dir, BASEDIR=basedir, TMP=L.editor_tmp, DISABLED=DISABLED_FUNCS))
@@ -1225,8 +1281,8 @@ def python_venv(L, owner_group, with_pip):
 
 
 def services(learners, groups):
-    """The Python app and the package watcher of each site, as systemd units."""
-    step('Python and packages')
+    """The Python app and the package watcher of each site, and the nightly backup, as systemd units."""
+    step('Python, packages and backups')
     wanted = {}
     for L in learners:
         a = L.a
@@ -1244,16 +1300,22 @@ def services(learners, groups):
                 PACKAGES_SERVICE, OWNER=a['OWNER'], GROUP=groups[L.n], STATE=L.state_dir, LOG=L.logs['packages'],
                 **common)
             wanted[L.packages_unit + '.path'] = fill(PACKAGES_PATH, WATCH=watch, UNIT=L.packages_unit, **common)
+    wanted[BACKUP_UNIT + '.service'] = fill(BACKUP_SERVICE, DIR=SITE_BACKUP_DIR, CODE=CODE_DIR)
+    wanted[BACKUP_UNIT + '.timer'] = BACKUP_TIMER
     gone = [u for u in our_units() if u not in wanted]
     for unit in gone:   # a site that doesn't use them any more
         if disable(unit):
             ok(f'switched off {unit}')
     for unit, text in wanted.items():
         write(f'{UNIT_DIR}/{unit}', text)
-    if not wanted and not gone:
-        say('none of the sites use Python or packages')
-        return
+    # Others may pass through, not look: each learner's folder belongs to their editor's group, and
+    # the setgid bit gives every copy made in it that group too, so only that editor reads them.
+    mkdir(SITE_BACKUP_DIR, 0o711)
+    for L in learners:
+        mkdir(L.backups, 0o2750, f'root:{groups[L.n]}')
     run(['systemctl', 'daemon-reload'])
+    enable(BACKUP_UNIT + '.timer')
+    ok(f"every night, the sites' files are copied to {SITE_BACKUP_DIR}/ (the last {KEEP_SITE_BACKUPS} days)")
     for L in learners:
         if L.on('PYTHON'):
             enable(L.python_unit, restart=True)
@@ -1378,7 +1440,7 @@ def editor_settings(L):
                                         ('packages', L.packages())) if on}
     return {'site_root': a['SITE_ROOT'], 'site_url': 'https://' + a['SITE_DOMAIN'], 'version': version(),
             'state': L.state_dir, 'logs': logs, 'private': L.private(), 'python': L.on('PYTHON'),
-            'packages': L.packages()}
+            'packages': L.packages(), 'backups': L.backups}
 
 
 def apply(learners, focus=None, takeover=(), login=None, le_register=None, chown_ok=False):
@@ -1675,6 +1737,8 @@ def dns_check(L):
 
 
 def questions(L, others):
+    """The two domains, then the settings: sensible defaults the first time (the last answers
+    after that), shown in one list that can be changed."""
     step('Questions' if not others else f'Questions for learner {L.n}')
     say('Press Enter to keep the value in [brackets].')
     a = L.a
@@ -1689,7 +1753,7 @@ def questions(L, others):
             a['SITE_DOMAIN'] = d
             break
     while True:
-        d = ask('Domain for the editor (a different one, e.g. edit.example.com)', a['EDITOR_DOMAIN']).lower()
+        d = ask('Domain for the editor (a second name for this server)', a['EDITOR_DOMAIN'] or 'edit.' + a['SITE_DOMAIN']).lower()
         if not valid_domain(d):
             warn("that doesn't look like a domain name")
         elif d == a['SITE_DOMAIN']:
@@ -1699,6 +1763,41 @@ def questions(L, others):
         else:
             a['EDITOR_DOMAIN'] = d
             break
+    if defaults(L, others):
+        print()
+        say(f'{B}Settings{N}')
+        describe(L)
+        if ask_yn('Change any of these?', False):
+            settings_questions(L, others)
+    else:   # the usual folder can't be used
+        settings_questions(L, others)
+
+    return site_problems(L)
+
+
+def defaults(L, others):
+    """Fill in what setup doesn't ask unless asked to: the site folder, PHP with the common
+    extensions, a private/ folder; no Python, packages or MariaDB, and search engines kept out.
+    Returns False if the usual folder can't be used, so it has to be asked."""
+    a = L.a
+    if not a['SITE_ROOT']:
+        root = '/var/www/' + a['SITE_DOMAIN']
+        if not valid_root(root) or any(nested(o.a['SITE_ROOT'], root) for o in others):
+            return False
+        a['SITE_ROOT'] = root
+    private = a['SITE_ROOT'] + '/private'
+    if a['PRIVATE'] == '' and L.runs_code() and os.path.isdir(P(private)) and os.listdir(P(private)):
+        say(f'The site\'s code keeps its data (a SQLite database, say) in {private}/, where visitors')
+        say("can't open it. That folder already exists and has files in it.")
+        a['PRIVATE'] = 'yes' if ask_yn('Keep private/ from visitors from now on?', True) else 'no'
+    for key, value in (('PHP_EXTRAS', 'yes'), ('PRIVATE', 'yes'), ('PACKAGES', 'no')):
+        if a[key] == '':
+            a[key] = value
+    return True
+
+
+def settings_questions(L, others):
+    a = L.a
     default_root = a['SITE_ROOT'] or '/var/www/' + a['SITE_DOMAIN']
     while True:
         root = ask("Folder for the website's files", default_root).rstrip('/')
@@ -1716,24 +1815,23 @@ def questions(L, others):
         a['PHP_EXTRAS'] = 'yes' if ask_yn('Install them?', a['PHP_EXTRAS'] != 'no') else 'no'
     say('Python runs as a Flask app: app.py in the site folder answers every address that isn\'t a file.')
     a['PYTHON'] = 'yes' if ask_yn('Run Python on the site?', a['PYTHON'] == 'yes') else 'no'
+    defaults(L, others)   # a new folder, or code to run, may bring the private/ question
     if L.runs_code():
-        private = a['SITE_ROOT'] + '/private'
-        if a['PRIVATE'] == '' and os.path.isdir(P(private)) and os.listdir(P(private)):
-            say(f'The site\'s code keeps its data (a SQLite database, say) in {private}/, where visitors')
-            say("can't open it. That folder already exists and has files in it.")
-            a['PRIVATE'] = 'yes' if ask_yn('Keep private/ from visitors from now on?', True) else 'no'
-        elif a['PRIVATE'] == '':
-            a['PRIVATE'] = 'yes'
         say('Packages: list them in ' + ' or '.join(
             f for f, on in (('composer.json', L.on('PHP')), ('requirements.txt', L.on('PYTHON'))) if on)
             + ' and save; they are installed a few seconds later.')
-        a['PACKAGES'] = 'yes' if ask_yn('Install packages that way?', a['PACKAGES'] != 'no') else 'no'
+        a['PACKAGES'] = 'yes' if ask_yn('Install packages that way?', a['PACKAGES'] == 'yes') else 'no'
         if L.private():
             say('MariaDB is a MySQL database server, for tutorials that use MySQL; it needs about 100 MB of memory.')
             say('(SQLite needs no server: a file in private/ is enough.)')
             a['MARIADB'] = 'yes' if ask_yn('Install MariaDB for the site?', a['MARIADB'] == 'yes') else 'no'
     a['INDEXABLE'] = 'yes' if ask_yn('Should search engines be able to find the site?', a['INDEXABLE'] == 'yes') else 'no'
 
+
+def site_problems(L):
+    """Another nginx file serving one of the names, or a site folder that belongs to root:
+    setup asks before changing either. Returns (files to take over, chown_ok)."""
+    a = L.a
     # Another nginx file already serving one of the names: pagepotter can take it over.
     ours = L.domains()
     takeover = []
@@ -1917,6 +2015,7 @@ def cmd_status(args):
     for L in learners:
         print()
         describe(L)
+        describe_backups(L)
         for r in disabled_records():
             if any(d in L.domains() for d in r.get('domains', [])):
                 say(f"took over: {r['from']} (kept as {r['to']})")
@@ -1926,6 +2025,53 @@ def cmd_status(args):
             continue
         failed += checks(L, mark=nginx_mark(L))
     return 2 if failed else 0
+
+
+def site_backups(L):
+    """The nightly copies of a site's files, oldest first."""
+    return sorted(glob.glob(P(L.backups + '/*.tar.gz')))
+
+
+def cmd_backup_sites(args):
+    """Run every night by pagepotter-backup.timer: each site's files as a .tar.gz, the newest
+    KEEP_SITE_BACKUPS kept. vendor/ is left out: composer installs it again from composer.json."""
+    need_root()
+    failed = 0
+    for L in all_learners():
+        domain, root = L.a['SITE_DOMAIN'], L.a['SITE_ROOT']
+        if not (valid_root(root) and os.path.isdir(P(root))):
+            continue
+        if not os.path.isdir(P(L.backups)):   # setup makes it; until then only root can read the copies
+            os.makedirs(P(L.backups), mode=0o700)
+        dest = L.backups + time.strftime('/%Y-%m-%d.tar.gz')
+        part = dest + '.part'
+        names = sorted(n for n in os.listdir(P(root)) if n != 'vendor')   # paths in the copy: index.html, images/...
+        if not names:
+            say(f'{domain}: the site folder is empty, nothing to copy')
+            continue
+        r = run(['tar', '-czf', P(part), '--exclude=.~*.tmp', '--warning=no-file-changed', '-C', P(root), '--', *names],
+                check=False, capture=True, merge=True)
+        # 1: a file changed while tar read it (the site's code was writing); the copy is still good.
+        if r.returncode not in (0, 1) or not os.path.isfile(P(part)):
+            warn(f'{domain}: the copy failed: {r.stdout.strip()[-500:]}')
+            if os.path.exists(P(part)):
+                os.unlink(P(part))
+            failed += 1
+            continue
+        os.replace(P(part), P(dest))
+        for old in site_backups(L)[:-KEEP_SITE_BACKUPS]:
+            os.unlink(old)
+        ok(f'{domain}: {dest} ({os.path.getsize(P(dest)) // 1024} KB)')
+    return 1 if failed else 0
+
+
+def describe_backups(L):
+    copies = site_backups(L)
+    if copies:
+        newest = os.path.basename(copies[-1])[:-len('.tar.gz')]
+        say(f'backups: {len(copies)} in {L.backups}/, the newest from {newest} (the editor has them under Backups)')
+    else:
+        say(f'backups: none yet; the first copy goes to {L.backups}/ tonight')
 
 
 def remove_learner(L, remove_site, v):
@@ -1995,6 +2141,8 @@ def cmd_uninstall(args):
     saved = backup()
     try:
         keep = remove_learner(L, remove_site, v)
+        if not others and any([disable(BACKUP_UNIT + '.timer'), disable(BACKUP_UNIT + '.service')]):
+            run(['systemctl', 'daemon-reload'], check=False)
     except Stop as e:
         rollback(saved, v)
         raise Stop(f'{e}\n   Nothing was removed.') from None
@@ -2025,13 +2173,14 @@ def cmd_uninstall(args):
     shutil.rmtree(SRC, ignore_errors=True)
     ok(f'pagepotter itself is removed from {CODE_DIR}')
     say("Left in place: the site's files, the Let's Encrypt certificates (certbot delete --cert-name <domain>),")
-    say(f'the users {L.default_owner} / {L.site_user} if pagepotter made them (userdel <name>), backups in {BACKUP_DIR},')
+    say(f'the users {L.default_owner} / {L.site_user} if pagepotter made them (userdel <name>), backups in {BACKUP_DIR}')
+    say(f'and the copies of the site in {SITE_BACKUP_DIR},')
     say('MariaDB databases if there were any, and nginx, PHP, Python and certbot themselves.')
     return 0
 
 
 COMMANDS = {'setup': cmd_setup, 'update': cmd_update, 'apply': cmd_apply, 'status': cmd_status,
-            'password': cmd_password, 'uninstall': cmd_uninstall}
+            'password': cmd_password, 'uninstall': cmd_uninstall, 'backup-sites': cmd_backup_sites}
 
 
 def main():

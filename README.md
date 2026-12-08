@@ -18,13 +18,14 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Mona
 - **Packages** listed in `composer.json` or `requirements.txt`, installed a few seconds after the list is saved.
 - **The editor** at `https://edit.example.com`:
   - a file list with new file, new folder, rename/move, delete and upload (or drag files onto it)
-  - [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, in GitHub's light and dark colours, for HTML, CSS, JavaScript, PHP, Python, JSON, Markdown, SQL and SVG: colours, indenting, closing tags and brackets, search with Ctrl+F, and VS Code's keys
+  - [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, in GitHub's light and dark colours (following the computer, or picked with a switch), for HTML, CSS, JavaScript, PHP, Python, JSON, Markdown, SQL and SVG: colours, indenting, closing tags and brackets, search with Ctrl+F, and VS Code's keys
   - [Emmet](https://emmet.io): type `ul>li*3`, press Tab
   - suggestions for HTML, CSS and PHP while typing
   - Ctrl+S saves in place and warns if the file was changed somewhere else in the meantime
-  - a PHP syntax check on every save that highlights the line with the mistake, with a hint in plain English
+  - a check on every save: PHP syntax errors with a hint in plain English, and in HTML a tag that's never closed, a closing tag with nothing to close, or a picture without `alt`
   - **typing help** from Beginner (the editor types only what you type) to Pro (suggestions and Emmet)
   - **history**: every save keeps the version it replaces, and one click brings it back
+  - **backups**: the server copies the whole site every night and keeps a week of copies; the editor puts single files back from them, or downloads a day as a `.zip`
   - **errors**: what the site's PHP and web server report, with hints for the common mistakes
   - a preview of the page next to the code, reloaded on every save, at full, phone, tablet or laptop width
   - a file list where you drag files into folders, or right-click to copy, paste, duplicate, rename or download them; paste a screenshot to upload it
@@ -67,10 +68,11 @@ Measured with Ubuntu 24.04's packages: the disk sizes are what setup installs on
 | MariaDB | 185 MB | plus 113 MB of data before the first table |
 | *Grows with use:* | | |
 | config backups | under 1 MB | the newest 20 |
+| site backups | about the site's size, compressed, 7 times | a copy every night, the last 7 kept |
 | logs | small | four weeks, compressed |
 | file history | small | text files only: 20 versions each, and one a day for a month |
 
-So a PHP site with setup's defaults (the extensions and composer) takes about 60 MB, plus git if the server lacks it. MariaDB is the only big part.
+So a PHP site with setup's defaults (PHP and its common extensions) takes about 60 MB, plus git if the server lacks it. MariaDB is the only big part.
 
 **Memory**
 
@@ -98,7 +100,7 @@ sudo git clone https://github.com/amin2783/pagepotter.git /opt/pagepotter
 sudo bash /opt/pagepotter/setup.sh
 ```
 
-Setup asks for the two domains, the folder for the site's files, whether to run PHP, whether search engines may find the site, and a username and password for the editor. Then it installs what's missing (nginx, PHP, certbot), gets the certificates, and checks that everything answers. It takes a few minutes.
+Setup asks for the two domains and a username and password for the editor. It shows the rest of its settings (PHP with the common extensions, the site folder, search engines kept out, and so on), and you can change them or press Enter. Then it installs what's missing (nginx, PHP, certbot), gets the certificates, and checks that everything answers. It takes a few minutes.
 
 [docs/setup.md](docs/setup.md) lists everything it asks, does and touches.
 
@@ -121,7 +123,7 @@ sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 
 ## Status
 
-Version 0.8.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
+Version 0.9.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
 
 ## License
 

@@ -60,7 +60,7 @@ if (!getenv('PAGEPOTTER_STATE') && is_string($CONFIG['state'] ?? null)) {
 $LOGS = array_filter(is_array($CONFIG['logs'] ?? null) ? $CONFIG['logs'] : [], 'is_string');
 // What the site uses besides files: a private/ folder for its data, a Python app, packages from a list.
 $FEATURES = ['private' => !empty($CONFIG['private']), 'python' => !empty($CONFIG['python']),
-             'packages' => !empty($CONFIG['packages'])];
+             'packages' => !empty($CONFIG['packages']), 'backups' => backup_dir() !== null];
 
 // --- branding -----------------------------------------------------------------------------
 // The pagepotter name and a small clay pot, on the login page and in the editor's top bar,
@@ -81,6 +81,33 @@ function brand_link(int $size): string
 function favicon_href(): string
 {
     return 'data:image/svg+xml,' . rawurlencode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' . LOGO_SHAPES . '</svg>');
+}
+
+// --- colours --------------------------------------------------------------------------------
+// GitHub's colours (Primer), light and dark, the same as the code's. The page follows the
+// computer's setting, unless the Theme button picked one: that's a cookie, so the page has the
+// right colours from the first paint (the login page too).
+const LIGHT_COLOURS = '--bg: #ffffff; --panel: #f6f8fa; --overlay: #ffffff; --button: #f6f8fa; --button-hover: #eef1f4; '
+    . '--line: #d0d7de; --text: #1f2328; --muted: #656d76; --accent: #0969da; --accent-text: #ffffff; --hover: #eaeef2; '
+    . '--active: #ddf4ff; --ok: #1a7f37; --warn: #9a6700; --err: #d1242f; --err-bg: #ffebe9; '
+    . '--lint-line: rgba(209, 36, 47, .12); --mark: rgba(9, 105, 218, .14); color-scheme: light;';
+const DARK_COLOURS = '--bg: #0d1117; --panel: #010409; --overlay: #161b22; --button: #21262d; --button-hover: #30363d; '
+    . '--line: #30363d; --text: #e6edf3; --muted: #7d8590; --accent: #1f6feb; --accent-text: #ffffff; --hover: #161b22; '
+    . '--active: rgba(56, 139, 253, .18); --ok: #3fb950; --warn: #d29922; --err: #f85149; --err-bg: #25171c; '
+    . '--lint-line: rgba(248, 81, 73, .15); --mark: rgba(56, 139, 253, .22); color-scheme: dark;';
+
+function theme_css(): string
+{
+    return ':root { ' . LIGHT_COLOURS . " }\n"
+        . '@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { ' . DARK_COLOURS . " } }\n"
+        . ':root[data-theme="dark"] { ' . DARK_COLOURS . " }\n";
+}
+
+/** data-theme for <html> when the Theme button picked light or dark. */
+function theme_attr(): string
+{
+    $t = $_COOKIE['pp_theme'] ?? '';
+    return in_array($t, ['light', 'dark'], true) ? " data-theme=\"$t\"" : '';
 }
 
 header('X-Frame-Options: DENY');
@@ -256,10 +283,12 @@ function login_page(string $error): never
     $checked = isset($_POST['login']) && empty($_POST['remember']) ? '' : ' checked';
     $brand = brand_link(22);
     $icon = favicon_href();
+    $colours = theme_css();
+    $theme = theme_attr();
     header('Content-Type: text/html; charset=utf-8');
     echo <<<HTML
 <!doctype html>
-<html lang="en">
+<html lang="en"$theme>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -267,16 +296,10 @@ function login_page(string $error): never
 <title>Log in · $host · pagepotter</title>
 <link rel="icon" href="$icon">
 <style>
-:root { --bg: #f6f7f9; --panel: #fff; --line: #dfe3e8; --text: #1d2330; --muted: #667085; --accent: #2f6fde;
-        --accent-text: #fff; --err: #cf222e; --err-bg: #ffebe9; color-scheme: light; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #16181d; --panel: #1e2128; --line: #2d313a; --text: #e6e8ec; --muted: #8b93a1; --accent: #4c8dff;
-          --accent-text: #0d1117; --err: #ff7b72; --err-bg: #3a1d1d; color-scheme: dark; }
-}
-* { box-sizing: border-box; }
+$colours* { box-sizing: border-box; }
 body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px; background: var(--bg); color: var(--text);
        font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-form { width: 100%; max-width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 24px; }
+form { width: 100%; max-width: 340px; background: var(--overlay); border: 1px solid var(--line); border-radius: 10px; padding: 24px; }
 h1 { font-size: 20px; margin: 0 0 4px; }
 .sub { color: var(--muted); margin: 0 0 18px; font-size: 14px; }
 label { display: block; font-size: 14px; margin: 12px 0 4px; }
@@ -1048,6 +1071,9 @@ function download_file(string $path): never
 function download(string $kind, string $rel): never
 {
     try {
+        if ($kind === 'backup') {
+            zip_backup((string)($_GET['day'] ?? ''));
+        }
         $path = existing($rel);
         if ($kind === 'file' && is_file($path)) {
             download_file($path);
@@ -1060,6 +1086,70 @@ function download(string $kind, string $rel): never
         http_response_code($e->status);
         header('Content-Type: text/plain; charset=utf-8');
         exit($e->getMessage() . "\n");
+    }
+}
+
+/** A .zip written straight to the browser, one entry at a time (no temp file, no ZipArchive):
+ *  deflated up to 8 MB, stored as it is above that or when it's compressed already. */
+final class ZipOut
+{
+    private $out;
+    private int $offset = 0;
+    private string $central = '';
+    private int $count = 0;
+
+    public function __construct(string $filename)
+    {
+        header('Content-Type: application/zip');
+        header('Content-Disposition: attachment; filename="' . $filename . '"');
+        while (ob_get_level()) {
+            ob_end_clean();
+        }
+        $this->out = fopen('php://output', 'wb');
+    }
+
+    /** A folder ($isDir), a file with its $data, or the file at $path copied as it is. */
+    public function add(string $name, bool $isDir, int $mtime, ?string $data = null, ?string $path = null): void
+    {
+        $t = getdate($mtime ?: time());
+        $time = ($t['hours'] << 11) | ($t['minutes'] << 5) | intdiv($t['seconds'], 2);
+        $date = (max(0, $t['year'] - 1980) << 9) | ($t['mon'] << 5) | $t['mday'];
+        $method = $crc = $size = 0;
+        if (!$isDir && $data !== null) {
+            $size = strlen($data);
+            $crc = crc32($data);
+            if (!in_array(ext_of($name), STORED_EXT, true) && ($packed = gzdeflate($data, 6)) !== false
+                && strlen($packed) < $size) {
+                [$method, $data] = [8, $packed];
+            }
+        } elseif (!$isDir && $path !== null) {
+            $size = (int)filesize($path);
+            $crc = (int)hexdec((string)hash_file('crc32b', $path));
+        }
+        $packedSize = $data === null ? $size : strlen($data);
+        $header = pack('VvvvvvVVVvv', 0x04034b50, 20, 0x0800, $method, $time, $date, $crc, $packedSize, $size,
+                       strlen($name), 0) . $name;
+        fwrite($this->out, $header);
+        if ($data !== null) {
+            fwrite($this->out, $data);
+        } elseif ($size > 0 && $path !== null && ($f = @fopen($path, 'rb'))) {
+            stream_copy_to_stream($f, $this->out, $size);
+            fclose($f);
+        }
+        $attrs = (($isDir ? 040755 : 0100644) << 16) | ($isDir ? 0x10 : 0);
+        $this->central .= pack('VvvvvvvVVVvvvvvVV', 0x02014b50, 0x0314, 20, 0x0800, $method, $time, $date, $crc,
+                               $packedSize, $size, strlen($name), 0, 0, 0, 0, $attrs, $this->offset) . $name;
+        $this->offset += strlen($header) + $packedSize;
+        $this->count++;
+    }
+
+    public function finish(): never
+    {
+        fwrite($this->out, $this->central);
+        fwrite($this->out, pack('VvvvvVVv', 0x06054b50, 0, 0, $this->count, $this->count, strlen($this->central),
+                                $this->offset, 0));
+        fclose($this->out);
+        exit;
     }
 }
 
@@ -1094,59 +1184,229 @@ function zip_site(?string $base = null): never
         exit("That is too big for a .zip download from here (over 65,000 files or 3.9 GB).\n");
     }
     $name = $base === $ROOT_REAL ? (string)parse_url($SITE, PHP_URL_HOST) : basename($base);
-    $name = preg_replace('/[^A-Za-z0-9._-]/', '', $name) ?: 'site';
-    header('Content-Type: application/zip');
-    header('Content-Disposition: attachment; filename="' . $name . '-' . date('Y-m-d') . '.zip"');
-    while (ob_get_level()) {
-        ob_end_clean();
-    }
-    $out = fopen('php://output', 'wb');
-    $offset = 0;
-    $central = '';
-    $count = 0;
+    $zip = new ZipOut((preg_replace('/[^A-Za-z0-9._-]/', '', $name) ?: 'site') . '-' . date('Y-m-d') . '.zip');
     foreach ($items as [$path, $isDir]) {
         $name = ltrim(substr($path, strlen((string)$base)), '/') . ($isDir ? '/' : '');
-        $t = getdate((int)@filemtime($path) ?: time());
-        $time = ($t['hours'] << 11) | ($t['minutes'] << 5) | intdiv($t['seconds'], 2);
-        $date = (max(0, $t['year'] - 1980) << 9) | ($t['mon'] << 5) | $t['mday'];
-        $method = 0;
-        $crc = 0;
-        $size = 0;
-        $data = null;   // null: copy the file as it is
-        if (!$isDir) {
-            $size = (int)filesize($path);
-            if ($size <= 8 * 1024 * 1024 && !in_array(ext_of($path), STORED_EXT, true)) {
-                $data = (string)@file_get_contents($path);
-                $size = strlen($data);
-                $crc = crc32($data);
-                $packed = gzdeflate($data, 6);
-                if ($packed !== false && strlen($packed) < $size) {
-                    [$method, $data] = [8, $packed];
+        $mtime = (int)@filemtime($path);
+        if ($isDir) {
+            $zip->add($name, true, $mtime);
+        } elseif (filesize($path) <= 8 * 1024 * 1024 && !in_array(ext_of($path), STORED_EXT, true)) {
+            $zip->add($name, false, $mtime, (string)@file_get_contents($path));
+        } else {
+            $zip->add($name, false, $mtime, null, $path);
+        }
+    }
+    $zip->finish();
+}
+
+// --- backups ------------------------------------------------------------------------------
+// Every night the server copies the whole site into a .tar.gz (pagepotter backup-sites) and
+// keeps the last 7. The editor lists them, shows the files of one, puts a file back into the
+// site (what the file has now goes to its history first), or sends a whole day as a .zip.
+
+const MAX_RESTORE_BYTES = 64 * 1024 * 1024;
+
+function backup_dir(): ?string
+{
+    global $CONFIG;
+    $dir = $CONFIG['backups'] ?? null;
+    return is_string($dir) && @is_dir($dir) ? rtrim($dir, '/') : null;
+}
+
+function backup_file(string $day): string
+{
+    $dir = backup_dir();
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $day)) {
+        throw new ApiError(400, 'Bad day');
+    }
+    if ($dir === null || !is_file("$dir/$day.tar.gz")) {
+        throw new ApiError(404, "There is no copy from $day (only the last 7 days are kept)");
+    }
+    return "$dir/$day.tar.gz";
+}
+
+function gz_bytes($gz, int $length): string
+{
+    $data = '';
+    while (strlen($data) < $length && ($chunk = gzread($gz, $length - strlen($data))) !== false && $chunk !== '') {
+        $data .= $chunk;
+    }
+    return $data;
+}
+
+/** Go through a .tar.gz one entry at a time, without unpacking it anywhere:
+ *  $each(path, isDir, isFile, size, mtime, read). read() returns the content, or with a stream
+ *  writes it there. Returning false stops. Long names (GNU and pax) are understood. */
+function tar_walk(string $file, callable $each): void
+{
+    $gz = @gzopen($file, 'rb');
+    if (!$gz) {
+        throw new ApiError(500, 'Could not open the copy ' . basename($file));
+    }
+    $long = null;
+    try {
+        while (strlen($h = gz_bytes($gz, 512)) === 512 && trim($h, "\0") !== '') {
+            $size = (int)octdec(trim(substr($h, 124, 12), "\0 "));
+            $mtime = (int)octdec(trim(substr($h, 136, 12), "\0 "));
+            $type = $h[156];
+            $name = rtrim(substr($h, 0, 100), "\0");
+            if (substr($h, 257, 5) === 'ustar' && ($prefix = rtrim(substr($h, 345, 155), "\0")) !== '') {
+                $name = "$prefix/$name";
+            }
+            $padded = $size + (512 - $size % 512) % 512;
+            if ($type === 'L' || $type === 'x' || $type === 'g') {   // the name of the next entry, or pax data
+                $data = substr(gz_bytes($gz, $padded), 0, $size);
+                if ($type === 'L') {
+                    $long = rtrim($data, "\0");
+                } elseif ($type === 'x' && preg_match('/^\d+ path=(.*)$/m', $data, $m)) {
+                    $long = $m[1];
                 }
-            } else {
-                $crc = (int)hexdec((string)hash_file('crc32b', $path));
+                continue;
+            }
+            if ($long !== null) {
+                [$name, $long] = [$long, null];
+            }
+            $done = 0;
+            $read = function ($to = null) use ($gz, $size, &$done): string {
+                $data = '';
+                while ($done < $size && ($chunk = gzread($gz, min($size - $done, 1 << 20))) !== false && $chunk !== '') {
+                    $done += strlen($chunk);
+                    if ($to) {
+                        fwrite($to, $chunk);
+                    } else {
+                        $data .= $chunk;
+                    }
+                }
+                return $data;
+            };
+            $path = trim(preg_replace('#^(\./)+#', '', $name), '/');
+            $go = $path === '' || $each($path, $type === '5', $type === '0' || $type === "\0" || $type === '7',
+                                          $size, $mtime, $read);
+            if ($padded - $done > 0) {
+                gz_bytes($gz, $padded - $done);
+            }
+            if ($go === false) {
+                break;
             }
         }
-        $packedSize = $data === null ? $size : strlen($data);
-        $header = pack('VvvvvvVVVvv', 0x04034b50, 20, 0x0800, $method, $time, $date, $crc, $packedSize, $size,
-                       strlen($name), 0) . $name;
-        fwrite($out, $header);
-        if ($data !== null) {
-            fwrite($out, $data);
-        } elseif ($size > 0 && ($f = @fopen($path, 'rb'))) {
-            stream_copy_to_stream($f, $out, $size);
-            fclose($f);
-        }
-        $attrs = (($isDir ? 040755 : 0100644) << 16) | ($isDir ? 0x10 : 0);
-        $central .= pack('VvvvvvvVVVvvvvvVV', 0x02014b50, 0x0314, 20, 0x0800, $method, $time, $date, $crc,
-                         $packedSize, $size, strlen($name), 0, 0, 0, 0, $attrs, $offset) . $name;
-        $offset += strlen($header) + $packedSize;
-        $count++;
+    } finally {
+        gzclose($gz);
     }
-    fwrite($out, $central);
-    fwrite($out, pack('VvvvvVVv', 0x06054b50, 0, 0, $count, $count, strlen($central), $offset, 0));
-    fclose($out);
-    exit;
+}
+
+function backups_list(): never
+{
+    $dir = backup_dir();
+    $list = [];
+    foreach ($dir === null ? [] : (glob("$dir/*.tar.gz") ?: []) as $f) {
+        $day = basename($f, '.tar.gz');
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $day)) {
+            $list[] = ['day' => $day, 'size' => (int)@filesize($f), 'time' => (int)@filemtime($f) * 1000];
+        }
+    }
+    usort($list, fn($a, $b) => strcmp($b['day'], $a['day']));
+    out(['backups' => $list]);
+}
+
+function backup_files(string $day): never
+{
+    $files = [];
+    $more = false;
+    tar_walk(backup_file($day), function ($path, $isDir, $isFile, $size, $mtime) use (&$files, &$more) {
+        if ($isFile && !str_starts_with(basename($path), '.~')) {
+            if (count($files) >= MAX_TREE_ITEMS) {
+                $more = true;
+                return false;
+            }
+            $files[] = ['path' => $path, 'size' => $size, 'time' => $mtime * 1000];
+        }
+        return true;
+    });
+    usort($files, fn($a, $b) => strnatcasecmp($a['path'], $b['path']));
+    out(['day' => $day, 'files' => $files, 'more' => $more]);
+}
+
+/** The folders of $relDir, made inside the site where they're missing. */
+function make_folders(string $relDir): void
+{
+    $done = '';
+    foreach ($relDir === '' ? [] : explode('/', $relDir) as $part) {
+        $next = $done === '' ? $part : "$done/$part";
+        $parent = existing($done);
+        if (!is_dir("$parent/$part")) {
+            check_name($part);
+            if (file_exists("$parent/$part") || !@mkdir("$parent/$part", 0755)) {
+                throw new ApiError(409, "Could not make the folder /$next");
+            }
+        }
+        $done = $next;
+    }
+}
+
+function restore_backup(array $in): never
+{
+    $rel = clean_rel((string)($in['path'] ?? ''));
+    $day = (string)($in['day'] ?? '');
+    if ($rel === '') {
+        throw new ApiError(400, 'Which file?');
+    }
+    $content = null;
+    tar_walk(backup_file($day), function ($path, $isDir, $isFile, $size, $mtime, $read) use ($rel, &$content) {
+        if (!$isFile || $path !== $rel) {
+            return true;
+        }
+        if ($size > MAX_RESTORE_BYTES) {
+            throw new ApiError(413, 'That file is too big to put back from here (over 64 MB): download the copy as a .zip instead');
+        }
+        $content = $read();
+        return false;
+    });
+    if ($content === null) {
+        throw new ApiError(404, "/$rel isn't in the copy from $day");
+    }
+    $slash = strrpos($rel, '/');
+    make_folders($slash === false ? '' : substr($rel, 0, $slash));
+    global $ROOT_REAL;
+    if (file_exists("$ROOT_REAL/$rel") || is_link("$ROOT_REAL/$rel")) {
+        $path = existing($rel);
+        if (!is_file($path)) {
+            throw new ApiError(409, "/$rel is a folder now");
+        }
+        $old = (string)@file_get_contents($path);
+        if ($old !== $content && is_text_file($path)) {
+            keep_version($rel, $old);
+        }
+    } else {
+        $path = fresh($rel);
+    }
+    write_file($path, $content);
+    clearstatcache();
+    out(['ok' => true, 'path' => rel_of($path), 'hash' => sha1($content)]);
+}
+
+/** One day's copy of the site as a .zip. */
+function zip_backup(string $day): never
+{
+    global $SITE;
+    $file = backup_file($day);
+    $host = preg_replace('/[^A-Za-z0-9._-]/', '', (string)parse_url($SITE, PHP_URL_HOST)) ?: 'site';
+    $zip = new ZipOut("$host-$day-backup.zip");
+    tar_walk($file, function ($path, $isDir, $isFile, $size, $mtime, $read) use ($zip) {
+        if ($isDir) {
+            $zip->add("$path/", true, $mtime);
+        } elseif ($isFile && $size <= 8 * 1024 * 1024) {
+            $zip->add($path, false, $mtime, $read());
+        } elseif ($isFile) {   // big: through a temp file, since the .zip needs its checksum first
+            $tmp = tempnam(sys_get_temp_dir(), 'pp-backup-');
+            $f = fopen($tmp, 'wb');
+            $read($f);
+            fclose($f);
+            $zip->add($path, false, $mtime, null, $tmp);
+            @unlink($tmp);
+        }
+        return true;
+    });
+    $zip->finish();
 }
 
 function api(string $op): never
@@ -1167,7 +1427,7 @@ function api(string $op): never
             fail(400, 'Bad request body');
         }
     }
-    $writes = ['save', 'create', 'rename', 'copy', 'delete', 'upload', 'settings'];
+    $writes = ['save', 'create', 'rename', 'copy', 'delete', 'upload', 'settings', 'restore'];
     if (in_array($op, $writes, true) && !$post) {
         fail(405, 'Use POST');
     }
@@ -1186,6 +1446,9 @@ function api(string $op): never
             'settings' => save_settings($in),
             'log'      => read_logs(),
             'db'       => db_view((string)($_GET['path'] ?? ''), (string)($_GET['sql'] ?? '')),
+            'backups'  => backups_list(),
+            'backup'   => backup_files((string)($_GET['day'] ?? '')),
+            'restore'  => restore_backup($in),
             default    => fail(404, 'Unknown action'),
         };
     } catch (ApiError $e) {
@@ -1243,7 +1506,7 @@ $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
 $monaco = 'assets/monaco-0.58.0-2';   // bundled (tools/build-monaco.sh); nginx serves assets/ with a long cache
 ?>
 <!doctype html>
-<html lang="en">
+<html lang="en"<?= theme_attr() ?>>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1276,6 +1539,7 @@ $monaco = 'assets/monaco-0.58.0-2';   // bundled (tools/build-monaco.sh); nginx 
       <button id="uploadBtn" title="Upload images or other files (or drag them onto the list)">Upload</button>
       <button id="refreshBtn" title="Reload the file list">↻</button>
       <a id="zipBtn" class="btn" href="?download=zip" download title="Download the whole site as a .zip file">⤓ .zip</a>
+      <button id="backupBtn" hidden aria-expanded="false" title="The site as it was on each of the last 7 nights: get a file back">Backups</button>
       <div class="where" id="where"></div>
       <input type="file" id="uploadInput" multiple hidden>
     </div>
@@ -1292,6 +1556,12 @@ $monaco = 'assets/monaco-0.58.0-2';   // bundled (tools/build-monaco.sh); nginx 
         <form class="db-query" id="dbForm"><input id="dbSql" spellcheck="false" autocomplete="off" placeholder="SELECT * FROM ..." aria-label="SQL query"><button type="submit">Run</button></form>
         <div class="db-result" id="dbResult"></div>
       </div>
+      <div id="backupView" class="db-view" hidden>
+        <div class="db-head"><strong id="bkTitle"></strong><span class="muted">Put back copies a file into the site. If it's there now, a text file's current content goes to its History first.</span>
+          <span class="grow"></span><button id="bkClose" title="Back to the code">✕ Close</button></div>
+        <input id="bkFilter" class="bk-filter" spellcheck="false" autocomplete="off" placeholder="Find a file: type part of its name" aria-label="Find a file">
+        <div class="bk-list" id="bkList"></div>
+      </div>
     </div>
     <div id="lintBar" class="lint" hidden></div>
     <div id="drawer" class="drawer" hidden>
@@ -1307,6 +1577,7 @@ $monaco = 'assets/monaco-0.58.0-2';   // bundled (tools/build-monaco.sh); nginx 
     <div class="foot">
       <button id="errBtn" class="foot-btn" aria-expanded="false" title="Errors from the site's PHP and web server">Errors <span id="errCount" class="count"></span></button>
       <span class="grow"></span>
+      <button id="themeBtn" class="foot-btn" title="Light or dark (auto: like the computer)">Theme: auto</button>
       <button id="helpBtn" class="foot-btn" aria-expanded="false" title="How much the editor helps while you type">Typing help</button>
     </div>
     <div id="helpPanel" class="pop help-pop" hidden role="dialog" aria-label="Typing help">
@@ -1348,6 +1619,11 @@ $monaco = 'assets/monaco-0.58.0-2';   // bundled (tools/build-monaco.sh); nginx 
   <input id="qoInput" spellcheck="false" autocomplete="off" placeholder="Go to file: type part of its name" aria-label="File name">
   <div id="qoList" class="qo-list"></div>
 </div>
+<div id="backupPanel" class="pop history-pop" hidden role="dialog" aria-label="Backups">
+  <div class="pop-title">Backups</div>
+  <p class="pop-note">The server copies the whole site every night and keeps the last 7. Open one to get a file back, or download it.</p>
+  <div class="versions" id="backupList"></div>
+</div>
 <div id="historyPanel" class="pop history-pop" hidden role="dialog" aria-label="History">
   <div class="pop-title" id="historyTitle">History</div>
   <p class="pop-note">Every save keeps the version before it. Pick one to load it here, then save to keep it (or press <kbd>Ctrl+Z</kbd> to go back).</p>
@@ -1364,30 +1640,14 @@ $monaco = 'assets/monaco-0.58.0-2';   // bundled (tools/build-monaco.sh); nginx 
 
 function editor_css(): string
 {
-    return <<<'EDITOR_CSS_END'
-:root {
-  --bg: #f6f7f9; --panel: #ffffff; --line: #dfe3e8; --text: #1d2330; --muted: #667085;
-  --accent: #2f6fde; --accent-text: #ffffff; --hover: #eef2f7; --active: #dde8fb;
-  --ok: #1a7f37; --warn: #9a6700; --err: #cf222e; --err-bg: #ffebe9; --lint-line: rgba(207, 34, 46, .12);
-  --mark: rgba(47, 111, 222, .14);
-  color-scheme: light;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #16181d; --panel: #1e2128; --line: #2d313a; --text: #e6e8ec; --muted: #8b93a1;
-    --accent: #4c8dff; --accent-text: #0d1117; --hover: #262a33; --active: #23344f;
-    --ok: #3fb950; --warn: #d29922; --err: #ff7b72; --err-bg: #3a1d1d; --lint-line: rgba(255, 123, 114, .16);
-    --mark: rgba(76, 141, 255, .22);
-    color-scheme: dark;
-  }
-}
+    return theme_css() . <<<'EDITOR_CSS_END'
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+body { background: var(--panel); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
        display: flex; flex-direction: column; overflow: hidden; }
-button, .btn { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+button, .btn { font: inherit; color: inherit; background: var(--button); border: 1px solid var(--line); border-radius: 6px;
        padding: 4px 10px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-button:hover:not(:disabled), .btn:hover { background: var(--hover); }
+button:hover:not(:disabled), .btn:hover { background: var(--button-hover); }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
 button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
@@ -1459,7 +1719,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .lint[hidden] { display: none; }
 .lint .hint, .entry .hint { display: block; color: var(--text); margin-top: 3px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 .pp-lint-line { background: var(--lint-line); }
-.db-view { position: absolute; inset: 0; overflow: auto; padding: 12px 14px; background: var(--panel); display: flex; flex-direction: column; gap: 10px; }
+.db-view { position: absolute; inset: 0; overflow: auto; padding: 12px 14px; background: var(--bg); display: flex; flex-direction: column; gap: 10px; }
 .db-view[hidden] { display: none; }
 .db-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; }
 .db-head strong { font-size: 15px; }
@@ -1497,7 +1757,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .src.php { background: #8892bf; color: #fff; } .src.nginx { background: #2da44e; color: #fff; }
 .src.python { background: #3572a5; color: #fff; } .src.packages { background: #b35900; color: #fff; }
 
-.pop { position: absolute; z-index: 40; width: 300px; padding: 10px 12px; font-size: 13px; background: var(--panel); color: var(--text);
+.pop { position: absolute; z-index: 40; width: 300px; padding: 10px 12px; font-size: 13px; background: var(--overlay); color: var(--text);
        border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
 .pop[hidden] { display: none; }
 .help-pop { right: 8px; bottom: 34px; }
@@ -1506,12 +1766,25 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .pop-note { color: var(--muted); margin: 4px 0 8px; font-size: 12.5px; }
 .pop label { display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer; }
 .pop label.sel { justify-content: space-between; }
-.pop select, .preview-bar select { font: inherit; font-size: 12.5px; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; }
+.pop select, .preview-bar select { font: inherit; font-size: 12.5px; color: inherit; background: var(--button); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; }
 .presets { display: flex; gap: 4px; }
 .presets button { flex: 1 1 auto; justify-content: center; padding: 3px 6px; font-size: 12.5px; }
 .versions { max-height: 50vh; overflow: auto; margin: 0 -6px; }
 .versions button { display: flex; width: 100%; justify-content: space-between; border: 0; background: transparent; padding: 5px 6px; font-size: 13px; }
 .versions .size { color: var(--muted); font-size: 12px; }
+.backup-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; font-size: 13px; }
+.backup-row .when { flex: 1; }
+.versions .backup-row button, .backup-row .btn { display: inline-flex; width: auto; padding: 1px 8px; font-size: 12.5px;
+                                                  border: 1px solid var(--line); background: var(--button); }
+.backup-row .size { font-size: 12px; white-space: nowrap; }
+.bk-filter { font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: inherit; background: var(--bg);
+             border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+.bk-list { font-size: 13px; }
+.bk-row { display: flex; align-items: center; gap: 10px; padding: 3px 4px; border-bottom: 1px solid var(--line); }
+.bk-row:hover { background: var(--hover); }
+.bk-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+           font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.bk-row button { padding: 1px 8px; font-size: 12.5px; }
 
 .splitter { width: 6px; flex: none; cursor: col-resize; background: var(--line); }
 .splitter:hover, .splitter.drag { background: var(--accent); }
@@ -1639,12 +1912,28 @@ let helpers = helpersFrom(CONFIG.settings && CONFIG.settings.helpers);
 // tools/build-monaco.sh), with its own keys and its own indenting (4 spaces, or what the file
 // already uses). pagepotter adds only what it lacks: closing HTML tags as they're
 // typed, HTML suggestions and Enter between tags in .php files, and the PHP words.
+// Light or dark: like the computer (auto), or picked with the Theme button, which keeps the
+// choice in a cookie so the server colours the page right from the start.
 const dark = matchMedia('(prefers-color-scheme: dark)');
+let theme = document.documentElement.dataset.theme || 'auto';
+const isDark = () => theme === 'dark' || (theme === 'auto' && dark.matches);
 const editor = monaco.editor.create($('editor'), {
-  model: null, theme: dark.matches ? 'github-dark' : 'github-light', automaticLayout: true, fixedOverflowWidgets: true,
+  model: null, theme: isDark() ? 'github-dark' : 'github-light', automaticLayout: true, fixedOverflowWidgets: true,
   wordWrap: store.get('wrap', true) ? 'on' : 'off', minimap: { enabled: false },
 });
-dark.addEventListener('change', (e) => monaco.editor.setTheme(e.matches ? 'github-dark' : 'github-light'));
+function applyTheme() {
+  if (theme === 'auto') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  monaco.editor.setTheme(isDark() ? 'github-dark' : 'github-light');
+  $('themeBtn').textContent = 'Theme: ' + theme;
+}
+function nextTheme() {
+  theme = { auto: 'light', light: 'dark', dark: 'auto' }[theme];
+  document.cookie = 'pp_theme=' + (theme === 'auto' ? '; Max-Age=0' : theme + '; Max-Age=31536000')
+    + '; Path=/; SameSite=Lax' + (location.protocol === 'https:' ? '; Secure' : '');
+  applyTheme();
+}
+dark.addEventListener('change', applyTheme);
 
 function toggleWrap() {
   const on = editor.getOption(monaco.editor.EditorOption.wordWrap) !== 'on';
@@ -1813,11 +2102,67 @@ function showLint(lint) {
   const line = Math.max(1, Math.min(editor.getModel().getLineCount(), lint.line));
   lintMark.set([{ range: new monaco.Range(line, 1, line, 1), options: { isWholeLine: true, className: 'pp-lint-line' } }]);
   const bar = $('lintBar');
-  bar.textContent = 'PHP error on line ' + lint.line + ': ' + lint.message + '  (click to jump there)';
+  bar.textContent = (lint.html ? 'HTML problem on line ' : 'PHP error on line ') + lint.line + ': ' + lint.message
+    + '  (click to jump there)';
   const hint = hintFor(lint.message);
   if (hint) { const h = document.createElement('span'); h.className = 'hint'; h.textContent = 'Hint: ' + hint; bar.append(h); }
   bar.onclick = () => goToLine(line);
   bar.hidden = false;
+}
+
+// ---- HTML check -----------------------------------------------------------------------------
+// After saving an .html file: a tag that's never closed, a closing tag with nothing to close,
+// or a picture without alt text. Browsers show the page anyway, often not as meant. Tags HTML
+// lets you leave open (<p>, <li>, <td>, ...) don't count, and neither does what's inside
+// <script>, <style> and comments.
+const VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+const MAY_STAY_OPEN = new Set(['p', 'li', 'dt', 'dd', 'option', 'optgroup', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th',
+  'rt', 'rp', 'colgroup', 'caption', 'html', 'head', 'body']);
+const CLOSES_P = new Set(['address', 'article', 'aside', 'blockquote', 'details', 'div', 'dl', 'fieldset', 'figcaption', 'figure',
+  'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'main', 'menu', 'nav', 'ol', 'p', 'pre', 'section',
+  'table', 'ul']);
+const ENDS_SIBLING = { li: ['li'], dt: ['dt', 'dd'], dd: ['dt', 'dd'], option: ['option'], tr: ['tr', 'td', 'th'],
+  td: ['td', 'th'], th: ['td', 'th'], tbody: ['thead', 'tbody', 'tr', 'td', 'th'], tfoot: ['thead', 'tbody', 'tr', 'td', 'th'] };
+function checkHtml(text) {
+  const lineAt = (i) => text.slice(0, i).split('\n').length;
+  const stack = [];
+  let alt = null;
+  const re = /<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|title)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|<(\/?)([a-zA-Z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
+  for (let m; (m = re.exec(text));) {
+    if (m[0].startsWith('<!--')) continue;
+    if (m[1]) {   // a whole <script>...</script>: check that it closes, skip what's inside
+      if (!new RegExp('</' + m[1] + '\\s*>$', 'i').test(m[0])) return { html: true, line: lineAt(m.index), message: '<' + m[1].toLowerCase() + '> is never closed.' };
+      continue;
+    }
+    const closing = m[2] === '/', name = m[3].toLowerCase(), line = lineAt(m.index);
+    if (VOID_ELEMENTS.has(name)) {
+      if (name === 'img' && !closing && !alt && !/\salt\s*=/i.test(m[4])) alt = line;
+      continue;
+    }
+    if (!closing) {
+      if (/\/\s*$/.test(m[4])) continue;   // <svg ... /> and the like
+      const ends = ENDS_SIBLING[name] || [];
+      while (stack.length && (ends.includes(stack[stack.length - 1].name) || (stack[stack.length - 1].name === 'p' && CLOSES_P.has(name)))) stack.pop();
+      stack.push({ name, line });
+      continue;
+    }
+    let i = stack.length - 1;
+    while (i >= 0 && stack[i].name !== name) i--;
+    if (i < 0) return { html: true, line, message: '</' + name + '> has no <' + name + '> before it to close.' };
+    const open = stack.slice(i + 1).filter((t) => !MAY_STAY_OPEN.has(t.name));
+    if (open.length) {
+      const t = open[open.length - 1];
+      return { html: true, line: t.line, message: '<' + t.name + '> is never closed: </' + name + '> on line ' + line + ' comes first.' };
+    }
+    stack.length = i;
+  }
+  const open = stack.filter((t) => !MAY_STAY_OPEN.has(t.name));
+  if (open.length) {
+    const t = open[open.length - 1];
+    return { html: true, line: t.line, message: '<' + t.name + '> is never closed (there is no </' + t.name + '> after it).' };
+  }
+  if (alt) return { html: true, line: alt, message: 'This <img> has no alt text. Add alt="..." with a few words about the picture, for people who can\'t see it.' };
+  return null;
 }
 
 // ---- plain-English hints for the PHP errors beginners meet most -------------------------
@@ -1874,6 +2219,7 @@ async function openFile(path, { quiet = false } = {}) {
   }
   closePops();
   closeDb();
+  closeBackup();
   clearLint();
   cur = { path: r.path, hash: r.hash };
   const old = editor.getModel();
@@ -1922,8 +2268,9 @@ async function save(force = false) {
   }
   if (!r || cur !== file) return;
   file.hash = r.hash; file.cleanVersion = version;
-  updateDirty(); showLint(r.lint);
-  if (r.lint) setStatus('Saved, but the PHP has an error (see below)', 'warn', true);
+  const lint = r.lint || (['html', 'htm'].includes(ext(file.path)) ? checkHtml(content) : null);
+  updateDirty(); showLint(lint);
+  if (lint) setStatus(lint.html ? 'Saved, but the HTML has a problem (see below)' : 'Saved, but the PHP has an error (see below)', 'warn', true);
   else setStatus('Saved ' + timeNow(), 'ok');
   if (CONFIG.packages && ['composer.json', 'requirements.txt'].includes(file.path)) {
     // The server installs them in a few seconds; what the install says shows under Errors.
@@ -2333,7 +2680,7 @@ async function copyText(text, what) {
 // ---- pop-up panels ------------------------------------------------------------------------
 function closePops() {
   for (const p of document.querySelectorAll('.pop')) p.hidden = true;
-  for (const b of [$('helpBtn'), $('historyBtn')]) b.setAttribute('aria-expanded', 'false');
+  for (const b of [$('helpBtn'), $('historyBtn'), $('backupBtn')]) b.setAttribute('aria-expanded', 'false');
 }
 function togglePop(pop, btn) {
   const opening = pop.hidden;
@@ -2346,7 +2693,7 @@ function placeBelow(pop, btn) {
   pop.style.top = (r.bottom + 6) + 'px';
   pop.style.left = Math.max(8, Math.min(innerWidth - pop.offsetWidth - 8, r.right - pop.offsetWidth)) + 'px';
 }
-document.addEventListener('mousedown', (e) => { if (!e.target.closest('.pop, #helpBtn, #historyBtn')) closePops(); });
+document.addEventListener('mousedown', (e) => { if (!e.target.closest('.pop, #helpBtn, #historyBtn, #backupBtn')) closePops(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePops(); });
 
 // ---- go to file (Ctrl+P) ------------------------------------------------------------------
@@ -2461,6 +2808,7 @@ let dbPath = null;
 function closeDb() { dbPath = null; $('dbView').hidden = true; }
 async function openDb(path) {
   closeFile();
+  closeBackup();
   dbPath = path;
   $('dbView').hidden = false; $('empty').hidden = true;
   $('filePath').textContent = '/' + path; $('filePath').classList.add('open');
@@ -2497,6 +2845,95 @@ async function runDb(sql) {
   const note = document.createElement('p'); note.className = 'muted';
   note.textContent = r.rows.length + (r.rows.length === 1 ? ' row' : ' rows') + (r.more ? ' (only the first 500 are shown)' : '');
   res.append(table, note);
+}
+
+// ---- backups ------------------------------------------------------------------------------
+// The server copies the whole site every night and keeps the last 7. Open a day to see its
+// files and put one back (what the file has now goes to its History first), or download the
+// day as a .zip. A file deleted by mistake, or a picture that got overwritten, comes back here.
+let backupDay = null, backupFiles = [];
+function niceDay(day) {
+  const [y, m, d] = day.split('-').map(Number), date = new Date(y, m - 1, d);
+  const ago = Math.round((new Date().setHours(0, 0, 0, 0) - date.getTime()) / 86400000);
+  return date.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }) + (ago === 0 ? ' (last night)' : '');
+}
+async function showBackups() {
+  if (!togglePop($('backupPanel'), $('backupBtn'))) return;
+  const box = $('backupList');
+  box.textContent = 'Loading…';
+  placeBelow($('backupPanel'), $('backupBtn'));
+  let r;
+  try { r = await api('backups'); }
+  catch (e) { box.textContent = e.message; return; }
+  box.textContent = '';
+  if (!r.backups.length) box.innerHTML = '<p class="pop-note">No copies yet: the first one is made tonight.</p>';
+  for (const b of r.backups) {
+    const row = document.createElement('div'); row.className = 'backup-row';
+    const when = document.createElement('span'); when.className = 'when'; when.textContent = niceDay(b.day);
+    const size = document.createElement('span'); size.className = 'size muted'; size.textContent = niceSize(b.size);
+    const files = document.createElement('button'); files.textContent = 'Open'; files.title = 'See the files of this copy, and get one back';
+    files.onclick = () => openBackup(b.day);
+    const zip = document.createElement('a'); zip.className = 'btn'; zip.textContent = '⤓ .zip';
+    zip.href = '?download=backup&day=' + encodeURIComponent(b.day); zip.download = '';
+    zip.title = 'Download this copy of the whole site';
+    row.append(when, size, files, zip);
+    box.append(row);
+  }
+  placeBelow($('backupPanel'), $('backupBtn'));
+}
+async function openBackup(day) {
+  closePops();
+  closeDb();
+  backupDay = day;
+  $('backupView').hidden = false; $('empty').hidden = true;
+  $('bkTitle').textContent = 'Backup from ' + niceDay(day);
+  $('bkFilter').value = '';
+  $('bkList').textContent = 'Loading…';
+  let r;
+  try { r = await api('backup', null, { day }); }
+  catch (e) { if (backupDay === day) $('bkList').textContent = e.message; return; }
+  if (backupDay !== day) return;
+  backupFiles = r.files;
+  renderBackup();
+  $('bkFilter').focus();
+}
+function renderBackup() {
+  const q = $('bkFilter').value.trim().toLowerCase(), list = $('bkList');
+  const files = backupFiles.filter((f) => !q || f.path.toLowerCase().includes(q));
+  list.textContent = '';
+  for (const f of files.slice(0, 500)) {
+    const row = document.createElement('div'); row.className = 'bk-row';
+    const name = document.createElement('span'); name.className = 'bk-path'; name.textContent = '/' + f.path; name.title = '/' + f.path;
+    const note = document.createElement('span'); note.className = 'muted';
+    note.textContent = exists(f.path) ? niceSize(f.size) : niceSize(f.size) + ', not in the site now';
+    const btn = document.createElement('button'); btn.textContent = 'Put back';
+    btn.title = 'Copy this file into the site as it was then';
+    btn.onclick = () => restoreFile(f.path);
+    row.append(name, note, btn);
+    list.append(row);
+  }
+  if (!files.length) list.innerHTML = '<div class="empty-note">' + (backupFiles.length ? 'No file matches.' : 'This copy has no files.') + '</div>';
+  else if (files.length > 500) list.insertAdjacentHTML('beforeend', '<div class="empty-note">Type part of a name to see the others.</div>');
+}
+async function restoreFile(path) {
+  const day = backupDay, when = niceDay(day);
+  const kept = isImage(path) ? 'The picture there now is replaced.' : 'What it has now goes to its History, so that can come back too.';
+  if (exists(path) && !confirm('Put back /' + path + ' as it was on ' + when + '?\n\n' + kept)) return;
+  if (cur && cur.path === path && isDirty() && !confirm('"' + path + '" has changes that are not saved here. Throw them away?')) return;
+  try { await api('restore', { day, path }); }
+  catch (e) { setStatus(e.message, 'err'); return; }
+  await loadTree();
+  if (cur && cur.path === path) {   // the open file: show what it has now (this closes the backup)
+    cur = null;
+    await openFile(path, { quiet: true });
+  } else if (backupDay === day) renderBackup();
+  setStatus('Put back /' + path + ' from ' + when, 'ok');
+  refreshPreviewAfterSave(path);
+}
+function closeBackup() {
+  backupDay = null;
+  $('backupView').hidden = true;
+  if (!cur && !dbPath) $('empty').hidden = false;
 }
 
 // ---- errors drawer ------------------------------------------------------------------------
@@ -2647,6 +3084,12 @@ document.querySelectorAll('#helpPanel [data-h]').forEach((el) => {
   el.onchange = () => setHelpers({ ...helpers, preset: 'custom', [el.dataset.h]: el.type === 'checkbox' ? el.checked : el.value });
 });
 $('historyBtn').onclick = showHistory;
+$('themeBtn').onclick = nextTheme;
+applyTheme();
+$('backupBtn').hidden = !CONFIG.backups;
+$('backupBtn').onclick = showBackups;
+$('bkClose').onclick = closeBackup;
+$('bkFilter').addEventListener('input', renderBackup);
 $('dbForm').onsubmit = (e) => { e.preventDefault(); runDb($('dbSql').value); };
 $('errBtn').hidden = !CONFIG.logs;
 $('errBtn').onclick = toggleDrawer;

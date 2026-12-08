@@ -11,9 +11,9 @@ sudo bash /opt/pagepotter/setup.sh
 
 | Command | What it does |
 |---|---|
-| `sudo pagepotter setup` | asks the questions, then sets everything up. Running it again is safe: press Enter to keep an answer. It also adds another learner (see below). |
+| `sudo pagepotter setup` | asks for the two domains, shows the settings, then sets everything up. Running it again is safe: press Enter to keep an answer, or change the settings. It also adds another learner (see below). |
 | `sudo pagepotter update` | gets the newest pagepotter with `git pull` and sets everything up again with the same answers, without questions. If there's nothing new, it says so and asks whether to reinstall anyway. |
-| `sudo pagepotter status` | shows the answers and checks that each site and editor answers, and how long the certificates have left |
+| `sudo pagepotter status` | shows the answers and the nightly backups, and checks that each site and editor answers, and how long the certificates have left |
 | `sudo pagepotter password` | gives an editor a new login; every browser has to log in again |
 | `sudo pagepotter uninstall` | removes a learner's editor and site, or pagepotter itself; the sites' files are never deleted |
 | `sudo pagepotter apply` | sets everything up again from the last answers, without questions (after a PHP upgrade, for example) |
@@ -34,20 +34,29 @@ The command is one Python file with no packages to install: Python is already on
 
 ## What it asks
 
+Setup asks for the two domains, then shows the settings it will use and asks **Change any of these?** (Enter means no). The first time, those are the defaults below; later, the last answers. Only a `y` brings the other questions.
+
 | Question | Default | Notes |
 |---|---|---|
 | Domain for the website | | |
-| Domain for the editor | | must be different from the website's |
+| Domain for the editor | `edit.<website domain>` | must be different from the website's, and point at this server too |
+| *Change any of these?* | no | with `y`, the questions below |
 | Folder for the website's files | `/var/www/<website domain>` | created if it doesn't exist |
 | Run PHP on the site? | yes | |
 | Install the common PHP extensions? | yes | only asked with PHP: `mbstring`, `gd`, `curl`, `xml`, `zip`, `sqlite3` (php-fpm leaves them out; most tutorials use them). They're installed for every PHP on the server. |
 | Run Python on the site? | no | a Flask app in `app.py`; see [Python](#python) |
-| Keep private/ from visitors from now on? | yes | only asked when the site folder already has a `private/` folder with files in it; see [The private folder](#the-private-folder) |
-| Install packages that way? | yes | only with PHP or Python: packages listed in `composer.json` or `requirements.txt` are installed when the list is saved; see [Packages](#packages) |
+| Install packages that way? | no | only with PHP or Python: packages listed in `composer.json` or `requirements.txt` are installed when the list is saved; see [Packages](#packages) |
 | Install MariaDB for the site? | no | only with PHP or Python; see [Databases](#databases) |
 | Should search engines be able to find the site? | no | the editor itself is always hidden from them |
-| Take it over? | no | only asked when another nginx file already serves one of the domains; see below |
-| Editor username and password | `learner` | asked the first time; later runs offer to keep the login |
+
+A few questions come only when they're needed, whatever the answer to *Change any of these?*:
+
+| Question | Default | When |
+|---|---|---|
+| Keep private/ from visitors from now on? | yes | the site folder already has a `private/` folder with files in it; see [The private folder](#the-private-folder) |
+| Take it over? | no | another nginx file already serves one of the domains; see below |
+| Hand the folder to a new user? | yes | the site folder belongs to root |
+| Editor username and password | `learner` | the first time; later runs offer to keep the login |
 
 The first time a server uses Let's Encrypt, setup also asks you to accept their [Subscriber Agreement](https://letsencrypt.org/repository/) and, optionally, for an email address for expiry warnings.
 
@@ -63,7 +72,7 @@ The first time a server uses Let's Encrypt, setup also asks you to accept their 
    - The site's logs go to `/var/log/pagepotter/` (four weeks are kept), where the editor's Errors list reads them.
 5. **The editor** is served straight from `/opt/pagepotter/editor`. Its settings (`/etc/pagepotter/editor.json`) and login (`/etc/pagepotter/login.json`) belong to root, so the editor can read them but not change them.
 6. **PHP**: two php-fpm pools, one for the editor and one for the site (if PHP is on). Each is limited to the folders it needs (`open_basedir`) and has shell functions such as `exec` disabled.
-7. **Python and packages**: the Python app and the package installs run as systemd services, each locked to what it needs (see below).
+7. **Python, packages and backups**: the Python app and the package installs run as systemd services, each locked to what it needs (see below). A timer copies the site's files every night (see [Backups](#backups)).
 8. **nginx and certificates**: for each domain without a certificate, it first serves plain http so Let's Encrypt can check the domain, then asks certbot for a certificate, then writes the full https site. A renewal hook reloads nginx when certbot renews a certificate.
 9. **MariaDB**, if asked for: a database and a user for the site.
 10. **Checks** that nginx serves the new settings, the editor asks for a login, its libraries load, logging in works, the site answers, PHP runs as the right user, has the extensions, can write in `private/` and writes its errors where the editor shows them, visitors can't open `private/`, the Python app answers, the MariaDB login works, the search-engine setting took effect, and how long each certificate has left.
@@ -105,6 +114,20 @@ composer can't install PHP extensions; those come from the server's packages, wh
 **SQLite** needs nothing extra: the site's code makes a database file in `private/` (for example `new PDO('sqlite:' . __DIR__ . '/private/site.db')` in PHP, or `sqlite3.connect('private/site.db')` in Python), and the editor opens it to show the tables and run `SELECT`s.
 
 **MariaDB** (MySQL) is there for tutorials that use it. Setup installs it once for the server, then makes a database and a user for the site with a random password, and writes the login to `private/database.txt`, where the learner can read it in the editor. The root copy is `/etc/pagepotter/mariadb.json`. MariaDB only listens on the server itself.
+
+## Backups
+
+Every night, between 3:30 and 4:30, a systemd timer copies each site's folder to `/var/backups/pagepotter-sites/pagepotter/<date>.tar.gz` and keeps the last 7. `private/` is in it (the site's database, say); `vendor/` isn't, because composer installs it again from `composer.json`. If the server was off at that time, the copy is made after it starts.
+
+The learner gets files back in the editor: **Backups** lists the copies, opens one to put single files back, or downloads it as a `.zip`. Each site's copies can be read by its own editor and by root, nobody else. On the server they're ordinary `.tar.gz` files:
+
+```bash
+sudo ls /var/backups/pagepotter-sites/pagepotter/
+mkdir -p /tmp/restore
+sudo tar -xzf /var/backups/pagepotter-sites/pagepotter/2026-12-08.tar.gz -C /tmp/restore
+```
+
+The copies live on the same disk as the site, so they protect against mistakes, not against losing the server: for that, keep a `.zip` somewhere else too. A copy takes about as much disk as the site (compressed), seven times. `sudo pagepotter backup-sites` makes one right away.
 
 ## More than one learner
 
@@ -150,7 +173,9 @@ For the first learner (the others have `pagepotter-2` and so on in the same plac
 | `/etc/systemd/system/pagepotter-packages.path`, `.service` | the package watcher and installer, if packages are on |
 | `/etc/letsencrypt/renewal-hooks/deploy/pagepotter-reload-nginx.sh` | reloads nginx after a renewal |
 | `/var/www/pagepotter-acme/` | where certbot puts its domain checks |
-| `/var/backups/pagepotter/` | backups from each run (the newest 20) |
+| `/var/backups/pagepotter/` | backups of the settings from each run (the newest 20) |
+| `/var/backups/pagepotter-sites/pagepotter/` | the nightly copies of the site's files (the last 7) |
+| `/etc/systemd/system/pagepotter-backup.timer`, `.service` | makes those copies (one for all learners) |
 
 ## Uploading files another way
 

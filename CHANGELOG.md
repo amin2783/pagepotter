@@ -1,9 +1,29 @@
 # Changelog
 
+## v0.9.0 (2026-12-08)
+
+- Setup asks less: the two domains (the editor's defaults to `edit.` plus the site's), then it shows the settings it will use and asks "Change any of these?". Pressing Enter keeps them: PHP with the common extensions, a `private/` folder, no Python, packages or MariaDB, search engines kept out. Running setup again shows the last answers the same way.
+- Nightly backups: a systemd timer copies each site's files every night and keeps the last 7 (`private/` included, `vendor/` left out). In the editor, **Backups** lists the copies: open one to put single files back (a deleted file, a replaced picture), or download it as a `.zip`. Each site's copies can be read only by root and that site's editor. `sudo pagepotter status` shows the newest one, and `sudo pagepotter backup-sites` makes one right away.
+- An HTML check on every save, next to the PHP one: a tag that's never closed, a closing tag with nothing to close, or an `<img>` without `alt` shows in the red bar with its line. Tags HTML lets you leave open (`<p>`, `<li>`, `<td>`, ...) don't count.
+- The whole editor and its login page are in GitHub's colours now, not just the code, and a **Theme** switch at the bottom picks light, dark or auto (like the computer). The choice is kept in a cookie, so the page has the right colours from the start.
+- The roadmap lists what isn't planned, with the reasons: a web page for server settings, a choice of code editors, the editor on the site's own domain, and installing by piping a script into a shell.
+
 ## v0.8.0 (2026-12-08)
 
 - More languages: JavaScript, JSON, Markdown, SQL and SVG/XML files get colours too (so does JavaScript inside `<script>`), and JSON files show their mistakes as you type. JavaScript gets colours and the words already in the file as suggestions, but not VS Code's full JavaScript helper: measured in Chrome, that helper alone takes about 95 MB of the browser's memory; the colours take about 3 MB.
 - The code is in GitHub's colours: GitHub Light or GitHub Dark, following the computer's setting. They're made from GitHub's own VS Code theme when Monaco is bundled.
+
+### Known issues and limitations
+
+- Setup asks every question, even when the defaults would do.
+- No backups of the site's files; History only covers text files saved in the editor.
+- Nothing checks HTML for unclosed tags.
+- Only the code area is in GitHub's colours (the side panels and the bar aren't), and there's no way to pick light or dark other than the computer's setting.
+- JavaScript has colours but no suggestions beyond the words in the file.
+- Barely tested on a real server so far.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login per site, and no two-factor login.
 
 ## v0.7.0 (2026-12-08)
 
