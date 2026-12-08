@@ -867,7 +867,7 @@ function save_settings(array $in): never
     if (!is_array($h)) {
         throw new ApiError(400, 'Bad settings');
     }
-    $clean = ['preset' => in_array($h['preset'] ?? '', ['plain', 'helpers', 'full', 'custom'], true) ? $h['preset'] : 'full',
+    $clean = ['preset' => in_array($h['preset'] ?? '', ['plain', 'helpers', 'full', 'custom'], true) ? $h['preset'] : 'plain',
               'suggest' => in_array($h['suggest'] ?? '', ['off', 'key', 'typing'], true) ? $h['suggest'] : 'typing'];
     foreach (HELPER_FLAGS as $k) {
         $clean[$k] = !empty($h[$k]);
@@ -1240,7 +1240,7 @@ $config = json_encode(['site' => $SITE, 'user' => $user, 'version' => $VERSION, 
                        'logs' => (bool)$LOGS] + $FEATURES,
                       JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP);
 $host = htmlspecialchars((string)(parse_url($SITE, PHP_URL_HOST) ?: 'site'));
-$cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a long cache
+$monaco = 'assets/monaco-0.58.0';   // bundled (tools/build-monaco.sh); nginx serves assets/ with a long cache
 ?>
 <!doctype html>
 <html lang="en">
@@ -1250,10 +1250,7 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
 <meta name="robots" content="noindex">
 <title><?= $host ?> · pagepotter</title>
 <link rel="icon" href="<?= favicon_href() ?>">
-<link rel="stylesheet" href="<?= $cm ?>/codemirror.min.css">
-<link rel="stylesheet" href="<?= $cm ?>/theme/material-darker.min.css">
-<link rel="stylesheet" href="<?= $cm ?>/addon/dialog/dialog.min.css">
-<link rel="stylesheet" href="<?= $cm ?>/addon/hint/show-hint.min.css">
+<link rel="stylesheet" href="<?= $monaco ?>/monaco.css">
 <link rel="stylesheet" href="?asset=css&amp;v=<?= asset_version('css') ?>">
 </head>
 <body>
@@ -1357,34 +1354,7 @@ $cm = 'assets/codemirror-5.65.18';   // bundled; nginx serves assets/ with a lon
   <div class="versions" id="versions"></div>
 </div>
 
-<script src="<?= $cm ?>/codemirror.min.js"></script>
-<script src="<?= $cm ?>/mode/xml/xml.min.js"></script>
-<script src="<?= $cm ?>/mode/javascript/javascript.min.js"></script>
-<script src="<?= $cm ?>/mode/css/css.min.js"></script>
-<script src="<?= $cm ?>/mode/htmlmixed/htmlmixed.min.js"></script>
-<script src="<?= $cm ?>/mode/clike/clike.min.js"></script>
-<script src="<?= $cm ?>/mode/php/php.min.js"></script>
-<script src="<?= $cm ?>/mode/markdown/markdown.min.js"></script>
-<script src="<?= $cm ?>/addon/edit/closetag.min.js"></script>
-<script src="<?= $cm ?>/addon/edit/closebrackets.min.js"></script>
-<script src="<?= $cm ?>/addon/edit/matchbrackets.min.js"></script>
-<script src="<?= $cm ?>/addon/selection/active-line.min.js"></script>
-<script src="<?= $cm ?>/addon/comment/comment.min.js"></script>
-<script src="<?= $cm ?>/addon/dialog/dialog.min.js"></script>
-<script src="<?= $cm ?>/addon/search/searchcursor.min.js"></script>
-<script src="<?= $cm ?>/addon/search/search.min.js"></script>
-<script src="<?= $cm ?>/addon/search/jump-to-line.min.js"></script>
-<script src="<?= $cm ?>/addon/hint/show-hint.min.js"></script>
-<script src="<?= $cm ?>/addon/hint/xml-hint.min.js"></script>
-<script src="<?= $cm ?>/addon/hint/html-hint.min.js"></script>
-<script src="<?= $cm ?>/addon/hint/css-hint.min.js"></script>
-<script src="<?= $cm ?>/addon/hint/javascript-hint.min.js"></script>
-<script src="<?= $cm ?>/addon/fold/xml-fold.min.js"></script>
-<script src="<?= $cm ?>/addon/fold/foldcode.min.js"></script>
-<script src="<?= $cm ?>/addon/fold/brace-fold.min.js"></script>
-<script src="<?= $cm ?>/addon/search/match-highlighter.min.js"></script>
-<script src="<?= $cm ?>/keymap/sublime.min.js"></script>
-<script src="assets/emmet-codemirror-1.2.4/browser.min.js"></script>
+<script src="<?= $monaco ?>/monaco.js"></script>
 <script type="application/json" id="pp-config"><?= $config ?></script>
 <script src="?asset=js&amp;v=<?= asset_version('js') ?>"></script>
 </body>
@@ -1483,13 +1453,12 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .editor-wrap { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; }
 .code-area { flex: 1; min-height: 0; position: relative; }
 #editor { height: 100%; }
-#editor .CodeMirror { height: 100%; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
 .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); background: var(--bg); text-align: center; padding: 20px; }
 .empty[hidden] { display: none; }
 .lint { padding: 6px 12px; background: var(--err-bg); color: var(--err); font-size: 13px; cursor: pointer; border-top: 1px solid var(--line); }
 .lint[hidden] { display: none; }
 .lint .hint, .entry .hint { display: block; color: var(--text); margin-top: 3px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-.cm-lint-line { background: var(--lint-line); }
+.pp-lint-line { background: var(--lint-line); }
 .db-view { position: absolute; inset: 0; overflow: auto; padding: 12px 14px; background: var(--panel); display: flex; flex-direction: column; gap: 10px; }
 .db-view[hidden] { display: none; }
 .db-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13px; }
@@ -1506,7 +1475,6 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
                                max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .db-result th { background: var(--hover); position: sticky; top: 0; }
 .db-result td.null { color: var(--muted); font-style: italic; }
-/* typing help "Colours" off: the code in one colour */
 
 .foot { display: flex; align-items: center; gap: 6px; padding: 2px 6px; min-height: 28px; background: var(--panel); border-top: 1px solid var(--line); }
 .foot-btn { border: 0; background: transparent; padding: 2px 8px; font-size: 12.5px; color: var(--muted); }
@@ -1557,25 +1525,6 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 #frame { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; background: #fff; transform-origin: 0 0; }
 .frame-box.sized #frame { box-shadow: 0 0 0 1px var(--line), 0 4px 16px rgba(0,0,0,.15); }
 .layout.dragging iframe { pointer-events: none; }
-
-.CodeMirror .emmet-abbreviation { text-decoration: underline 1px dotted; text-underline-offset: 3px; }
-.CodeMirror .emmet-abbreviation-preview { padding: 4px 8px; background: var(--panel); color: var(--text); border: 1px solid var(--line);
-       border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.2); font-size: 12.5px; z-index: 10; max-width: 480px; }
-.CodeMirror .emmet-abbreviation-preview .CodeMirror { height: auto; background: transparent; }
-.CodeMirror .emmet-error { color: var(--err); }
-.CodeMirror .emmet-tag-pair, .CodeMirror .emmet-open-tag, .CodeMirror .emmet-close-tag { background: var(--mark); border-radius: 2px; }
-.CodeMirror .emmet-panel { position: absolute; left: 0; right: 0; bottom: 0; z-index: 12; padding: 6px 8px; background: var(--panel);
-                           border-top: 1px solid var(--line); box-shadow: 0 -4px 12px rgba(0,0,0,.12); }
-.CodeMirror .emmet-panel input { width: 100%; font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text);
-                                 background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
-.CodeMirror .emmet-panel .emmet-error, .CodeMirror .emmet-panel-error { color: var(--err); font-size: 12px; }
-.cm-matchhighlight { background: var(--mark); border-radius: 2px; }
-.CodeMirror-foldmarker { color: var(--accent); background: var(--hover); border-radius: 3px; padding: 0 4px; cursor: pointer; font-family: system-ui, sans-serif; }
-
-.CodeMirror-hints { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 3px; z-index: 30;
-       box-shadow: 0 6px 18px rgba(0,0,0,.25); font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 15em; }
-.CodeMirror-hint { color: var(--text); padding: 2px 8px; border-radius: 4px; }
-li.CodeMirror-hint-active { background: var(--accent); color: var(--accent-text); }
 
 @media (max-width: 760px) {
   .bar { flex-wrap: wrap; }
@@ -1637,16 +1586,14 @@ const timeNow = () => new Date().toLocaleTimeString([], { hour: '2-digit', minut
 // ---- file types ---------------------------------------------------------------------------
 const ext = (p) => { const m = /\.([^./]+)$/.exec(p); return m ? m[1].toLowerCase() : ''; };
 const isPage = (p) => ['html', 'htm', 'php'].includes(ext(p));
-function modeFor(p) {
+// The editor knows four languages: HTML, CSS, PHP and Python. Other text files open as plain text.
+function languageFor(p) {
   switch (ext(p)) {
-    case 'html': case 'htm': return 'htmlmixed';
-    case 'php': case 'phtml': return 'application/x-httpd-php';
+    case 'html': case 'htm': return 'html';
+    case 'php': case 'phtml': return 'php';
     case 'css': return 'css';
-    case 'js': case 'mjs': return 'javascript';
-    case 'json': return { name: 'javascript', json: true };
-    case 'svg': case 'xml': return 'xml';
-    case 'md': return 'markdown';
-    default: return 'text/plain';
+    case 'py': return 'python';
+    default: return 'plaintext';
   }
 }
 function dotClass(p, dir) {
@@ -1675,204 +1622,86 @@ const PRESET_NOTES = {
   custom: 'Your own mix of the switches below.',
 };
 function helpersFrom(saved) {
-  const preset = saved && PRESET_NAMES[saved.preset] ? saved.preset : 'full';
-  const h = { preset, ...(PRESETS[preset] || PRESETS.full) };
+  const preset = saved && PRESET_NAMES[saved.preset] ? saved.preset : 'plain';
+  const h = { preset, ...(PRESETS[preset] || PRESETS.plain) };
   if (preset === 'custom') for (const k of Object.keys(PRESETS.full)) if (saved[k] !== undefined) h[k] = saved[k];
   return h;
 }
 let helpers = helpersFrom(CONFIG.settings && CONFIG.settings.helpers);
 
-// ---- keys ---------------------------------------------------------------------------------
-// Besides the basics, the keys people know from VS Code: several cursors (Alt+click, Ctrl+D,
-// Ctrl+Alt+Up/Down), moving and copying whole lines, folding, and Emmet's actions. The editor
-// doesn't show them anywhere, so beginners aren't swamped; docs/editor.md lists them.
-function runEmmet(ed, command) {
-  try { return ed.execCommand(command); } catch { return CodeMirror.Pass; }
-}
-function emmetKey(command) { return (ed) => runEmmet(ed, command); }
-const inMarkup = (ed) => ['xml', 'css'].includes(ed.getModeAt(ed.getCursor()).name);   // HTML (also in PHP files), CSS
-const selectionsOf = (ed) => JSON.stringify(ed.listSelections());
-function escKey(ed) {
-  if (ed.listSelections().length > 1) return ed.execCommand('singleSelection');
-  return helpers.emmet ? runEmmet(ed, 'emmetResetAbbreviation') : CodeMirror.Pass;
-}
-function copyLineUp(ed) {   // the lines are copied, and the cursor stays on the upper copy
-  const sels = ed.listSelections().slice().sort((a, b) => CodeMirror.cmpPos(a.from(), b.from()));
-  const after = [];
-  let added = 0;
-  ed.operation(() => {
-    for (const r of sels) {
-      const from = r.from().line + added, to = r.to().line + added;
-      ed.replaceRange('\n' + ed.getRange(CodeMirror.Pos(from, 0), CodeMirror.Pos(to)), CodeMirror.Pos(to), null, '+duplicate');
-      after.push({ anchor: CodeMirror.Pos(r.anchor.line + added, r.anchor.ch), head: CodeMirror.Pos(r.head.line + added, r.head.ch) });
-      added += to - from + 1;
-    }
-    ed.setSelections(after);
-  });
-}
-function stepNumber(command) {   // Emmet's +1/-1 on the number at the cursor; elsewhere the key does what it did
-  return (ed) => {
-    const gen = ed.changeGeneration();
-    runEmmet(ed, command);
-    return ed.isClean(gen) ? CodeMirror.Pass : undefined;
-  };
-}
-function matchingPair(ed) {   // the other end of a tag in HTML, of a bracket elsewhere
-  const before = selectionsOf(ed);
-  if (inMarkup(ed)) runEmmet(ed, 'emmetGoToTagPair');
-  if (selectionsOf(ed) === before) ed.execCommand('goToBracket');
-}
-function growSelection(ed) {
-  const before = selectionsOf(ed);
-  if (inMarkup(ed)) runEmmet(ed, 'emmetBalance');
-  if (selectionsOf(ed) === before) ed.execCommand('selectBetweenBrackets');
-}
-function shrinkSelection(ed) {
-  const before = selectionsOf(ed);
-  if (inMarkup(ed)) runEmmet(ed, 'emmetBalanceInward');
-  if (selectionsOf(ed) === before) ed.execCommand('undoSelection');
-}
-function blockComment(ed) {
-  if (inMarkup(ed)) return runEmmet(ed, 'emmetToggleComment');
-  ed.operation(() => {
-    for (const r of ed.listSelections()) if (!ed.uncomment(r.from(), r.to())) ed.blockComment(r.from(), r.to());
-  });
-}
-function toggleWrap(ed) {
-  ed.setOption('lineWrapping', !ed.getOption('lineWrapping'));
-  store.set('wrap', ed.getOption('lineWrapping'));
-}
-// Like VS Code: Alt+click adds a cursor (Ctrl+click too, Cmd+click on a Mac); Shift+Alt+drag selects a box.
-function mouseKeys(ed, repeat, e) {
-  const box = e.altKey && e.shiftKey;
-  return { unit: box ? 'rectangle' : repeat === 'double' ? 'word' : repeat === 'triple' ? 'line' : 'char',
-           addNew: !box && (e.altKey || (mac ? e.metaKey : e.ctrlKey)), extend: e.shiftKey && !box };
-}
-const KEYS = {
-  'Tab': tabKey, 'Shift-Tab': 'indentLess', 'Enter': enterKey, 'Esc': escKey,
-  'Ctrl-S': () => save(), 'Cmd-S': () => save(),
-  'Ctrl-/': 'toggleComment', 'Cmd-/': 'toggleComment',
-  'Ctrl-Space': (ed) => helpers.suggest === 'off' ? CodeMirror.Pass : openHints(ed),
-  // several cursors
-  'Ctrl-D': 'selectNextOccurrence', 'Cmd-D': 'selectNextOccurrence',
-  'Shift-Ctrl-L': 'findAllUnder', 'Shift-Cmd-L': 'findAllUnder', 'Ctrl-F2': 'findAllUnder',
-  'Ctrl-Alt-Up': 'addCursorToPrevLine', 'Ctrl-Alt-Down': 'addCursorToNextLine',
-  'Cmd-Alt-Up': 'addCursorToPrevLine', 'Cmd-Alt-Down': 'addCursorToNextLine',
-  'Ctrl-U': 'undoSelection', 'Cmd-U': 'undoSelection',
-  // whole lines
-  'Alt-Up': 'swapLineUp', 'Alt-Down': 'swapLineDown',
-  'Shift-Alt-Up': copyLineUp, 'Shift-Alt-Down': 'duplicateLine',
-  'Shift-Ctrl-K': 'deleteLine', 'Shift-Cmd-K': 'deleteLine',
-  'Ctrl-Enter': 'insertLineAfter', 'Cmd-Enter': 'insertLineAfter',
-  'Shift-Ctrl-Enter': 'insertLineBefore', 'Shift-Cmd-Enter': 'insertLineBefore',
-  'Ctrl-L': 'selectLine', 'Cmd-L': 'selectLine',
-  'Ctrl-]': 'indentMore', 'Ctrl-[': 'indentLess', 'Cmd-]': 'indentMore', 'Cmd-[': 'indentLess',
-  // selections, brackets, comments, folding, wrapping
-  'Shift-Alt-Right': growSelection, 'Shift-Alt-Left': shrinkSelection,
-  'Shift-Ctrl-\\': matchingPair, 'Shift-Cmd-\\': matchingPair,
-  'Shift-Alt-A': blockComment,
-  'Shift-Ctrl-[': 'fold', 'Shift-Ctrl-]': 'unfold', 'Cmd-Alt-[': 'fold', 'Cmd-Alt-]': 'unfold',
-  'Alt-Z': toggleWrap,
-  // finding and going places
-  'Ctrl-G': 'jumpToLine', 'Ctrl-H': 'replace', 'Cmd-Alt-F': 'replace', 'F3': 'findNext', 'Shift-F3': 'findPrev',
-  // Emmet's actions (Tab expands an abbreviation; see tabKey)
-  'Ctrl-Alt-Right': emmetKey('emmetGoToNextEditPoint'), 'Ctrl-Alt-Left': emmetKey('emmetGoToPreviousEditPoint'),
-  'Shift-Ctrl-A': emmetKey('emmetWrapWithAbbreviation'), 'Shift-Cmd-A': emmetKey('emmetWrapWithAbbreviation'),
-  'Shift-Ctrl-;': emmetKey('emmetRemoveTag'), 'Shift-Cmd-;': emmetKey('emmetRemoveTag'),
-  "Shift-Ctrl-'": emmetKey('emmetSplitJoinTag'), "Shift-Cmd-'": emmetKey('emmetSplitJoinTag'),
-  'Shift-Ctrl-Y': emmetKey('emmetEvaluateMath'), 'Shift-Cmd-Y': emmetKey('emmetEvaluateMath'),
-  'Shift-Ctrl-.': emmetKey('emmetSelectNextItem'), 'Shift-Ctrl-,': emmetKey('emmetSelectPreviousItem'),
-  'Shift-Cmd-.': emmetKey('emmetSelectNextItem'), 'Shift-Cmd-,': emmetKey('emmetSelectPreviousItem'),
-  'Ctrl-Up': stepNumber('emmetIncrementNumber1'), 'Ctrl-Down': stepNumber('emmetDecrementNumber1'),
-};
-
 // ---- editor -------------------------------------------------------------------------------
+// Monaco, the editor inside VS Code, with its own keys and its own indenting (4 spaces, or what
+// the file already uses). pagepotter adds only what it lacks: closing HTML tags as they're
+// typed, HTML suggestions and Enter between tags in .php files, and the PHP words.
 const dark = matchMedia('(prefers-color-scheme: dark)');
-// Typing ">" closes the tag. For these, the closing tag goes two lines down with the cursor on an
-// indented line between, because they hold other tags; the rest (h1, p, li, a, ...) stay on one
-// line. CodeMirror's own list is from HTML 4: it splits h1 and p but not section or nav.
-const CLOSE_TAGS = { whenOpening: true, whenClosing: true, indentTags: [
-  'html', 'head', 'body', 'div', 'header', 'nav', 'main', 'section', 'article', 'aside', 'footer',
-  'ul', 'ol', 'dl', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'form', 'fieldset', 'select', 'figure',
-  'details', 'blockquote', 'style', 'svg', 'video', 'audio', 'picture', 'noscript', 'template'] };
-const cm = CodeMirror($('editor'), {
-  value: '', mode: 'text/plain', theme: dark.matches ? 'material-darker' : 'default',
-  lineNumbers: true, lineWrapping: store.get('wrap', true), indentUnit: 2, tabSize: 2, indentWithTabs: false,
-  styleActiveLine: true, matchBrackets: true, autoCloseBrackets: true, autoCloseTags: CLOSE_TAGS,
-  readOnly: 'nocursor',
-  emmet: { mark: true, preview: true, markTagPairs: true, autoRenameTags: true },
-  configureMouse: mouseKeys,
-  extraKeys: CodeMirror.normalizeKeyMap(KEYS),
+const editor = monaco.editor.create($('editor'), {
+  model: null, theme: dark.matches ? 'vs-dark' : 'vs', automaticLayout: true, fixedOverflowWidgets: true,
+  wordWrap: store.get('wrap', true) ? 'on' : 'off', minimap: { enabled: false },
 });
-dark.addEventListener('change', (e) => cm.setOption('theme', e.matches ? 'material-darker' : 'default'));
+dark.addEventListener('change', (e) => monaco.editor.setTheme(e.matches ? 'vs-dark' : 'vs'));
 
-function applyHelpers() {
-  const h = helpers;
-  cm.setOption('lineNumbers', h.lineNumbers);
-  cm.setOption('smartIndent', h.indent);
-  cm.setOption('electricChars', h.indent);
-  cm.setOption('autoCloseTags', h.closeTags ? CLOSE_TAGS : false);
-  cm.setOption('autoCloseBrackets', h.closeBrackets);
-  cm.setOption('matchBrackets', h.matching);
-  cm.setOption('highlightSelectionMatches', h.matching ? { minChars: 2, delay: 150 } : false);   // other copies of the selected text
-  cm.setOption('emmet', { mark: h.emmet, preview: h.emmet, markTagPairs: h.matching, autoRenameTags: h.matching && h.closeTags });
-  if (h.suggest === 'off' && cm.state.completionActive) cm.closeHint();
-  $('helpBtn').textContent = 'Typing help: ' + PRESET_NAMES[h.preset];
-  for (const b of document.querySelectorAll('#presets button')) b.setAttribute('aria-pressed', String(b.dataset.preset === h.preset));
-  $('presetNote').textContent = PRESET_NOTES[h.preset];
-  for (const el of document.querySelectorAll('#helpPanel [data-h]')) {
-    if (el.type === 'checkbox') el.checked = !!h[el.dataset.h]; else el.value = h[el.dataset.h];
-  }
-  const tips = [];
-  if (h.emmet) tips.push('Emmet: type <code>!</code> or <code>ul>li*3</code> then <kbd>Tab</kbd>');
-  if (h.suggest === 'typing') tips.push('Suggestions: <kbd>Enter</kbd> picks, <kbd>Esc</kbd> closes, <kbd>Ctrl+Space</kbd> opens');
-  if (h.suggest === 'key') tips.push('Suggestions: <kbd>Ctrl+Space</kbd> opens, <kbd>Enter</kbd> picks');
-  tips.push('<kbd>Ctrl+S</kbd> saves, <kbd>Ctrl+F</kbd> searches');
-  $('sideHint').innerHTML = tips.join('<br>');
+function toggleWrap() {
+  const on = editor.getOption(monaco.editor.EditorOption.wordWrap) !== 'on';
+  editor.updateOptions({ wordWrap: on ? 'on' : 'off' });
+  store.set('wrap', on);
 }
-let helpersTimer = 0;
-function setHelpers(h) {
-  helpers = h;
-  applyHelpers();
-  clearTimeout(helpersTimer);
-  helpersTimer = setTimeout(() => {
-    api('settings', { helpers }).catch((e) => setStatus('Typing help not saved: ' + e.message, 'err'));
-  }, 400);
+const suggestOff = editor.createContextKey('ppSuggestOff', false);
+editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Space, () => {}, 'ppSuggestOff');   // suggestions off: not even on Ctrl+Space
+editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.KeyZ, toggleWrap);
+
+// Where the cursor is in a page: in PHP code (<?php ... ?>), in a <script> or <style>, in a
+// comment, or in the HTML itself.
+function textBefore(model, pos) {
+  return model.getValueInRange(new monaco.Range(1, 1, pos.lineNumber, pos.column));
+}
+function inPhpCode(text) { return text.lastIndexOf('<?') > text.lastIndexOf('?>'); }
+function inHtml(model, text) {
+  const lang = model.getLanguageId(), low = text.toLowerCase();
+  if (lang !== 'html' && lang !== 'php') return false;
+  if (lang === 'php' && inPhpCode(text)) return false;
+  return low.lastIndexOf('<script') <= low.lastIndexOf('</script') && low.lastIndexOf('<style') <= low.lastIndexOf('</style')
+      && low.lastIndexOf('<!--') <= low.lastIndexOf('-->');
 }
 
-function softTab(ed) {
-  if (ed.somethingSelected()) return ed.execCommand('indentMore');
-  ed.replaceSelection(' '.repeat(ed.getOption('indentUnit')), 'end', '+input');
-}
-// Enter: a bare new line when "Indent new lines" is off. Otherwise Emmet's line break, which
-// also opens <div>|</div> up into three lines, and falls back to CodeMirror's indenting one.
-function enterKey(ed) {
-  if (!helpers.indent) return ed.replaceSelection('\n', 'end', '+input');
-  return ed.execCommand('emmetInsertLineBreak');
-}
-// Tab: expand an Emmet abbreviation if there is one, else indent. Emmet doesn't know PHP files,
-// so there it runs only in the HTML parts, not inside PHP code blocks.
-function tabKey(ed) {
-  if (ed.somethingSelected()) return ed.execCommand('indentMore');
-  if (!helpers.emmet) return softTab(ed);
-  if (cur && ext(cur.path) === 'php') {
-    if (ed.getModeAt(ed.getCursor()).name === 'xml') {
-      const gen = ed.changeGeneration();
-      try { ed.execCommand('emmetExpandAbbreviationAll'); } catch {}
-      if (!ed.isClean(gen)) return;
-    }
-    return softTab(ed);
-  }
-  let r;
-  try { r = ed.execCommand('emmetExpandAbbreviation'); } catch { r = CodeMirror.Pass; }
-  if (r === CodeMirror.Pass) softTab(ed);
-}
+// Typing ">" at the end of an opening tag adds its closing tag after the cursor: <p>|</p>.
+// Enter between the two then puts the closing tag two lines down, indented (Monaco does that).
+const VOID_TAGS = ['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'];
+editor.onDidChangeModelContent((e) => {
+  if (!helpers.closeTags || e.isUndoing || e.isRedoing || e.changes.length !== 1 || e.changes[0].text !== '>') return;
+  const model = editor.getModel(), r = e.changes[0].range;
+  const pos = new monaco.Position(r.startLineNumber, r.startColumn + 1);
+  const before = textBefore(model, pos);
+  const m = /<([a-zA-Z][\w:.-]*)(\s[^<>]*)?>$/.exec(before);
+  if (!m || before.endsWith('/>') || VOID_TAGS.includes(m[1].toLowerCase()) || !inHtml(model, before.slice(0, m.index))) return;
+  const closing = '</' + m[1] + '>';
+  if (model.getLineContent(pos.lineNumber).slice(pos.column - 1).toLowerCase().startsWith(closing.toLowerCase())) return;
+  queueMicrotask(() => {   // (not from inside the change itself)
+    if (editor.getModel() !== model || !pos.equals(editor.getPosition())) return;
+    const at = monaco.Selection.fromPositions(pos, pos);
+    editor.executeEdits('close-tag', [{ range: at, text: closing }], [at]);
+  });
+});
 
-// ---- autocomplete -------------------------------------------------------------------------
-// A list pops up while typing: HTML tags and attributes, CSS properties and values, JavaScript,
-// and in PHP the common functions plus the variables already used in the file.
-// Enter or Tab picks, Esc closes, Ctrl+Space opens it by hand. (Emmet still works: when no list
-// is open, Tab expands the abbreviation.)
+// VS Code's indenting rules for HTML, which Monaco's own HTML lacks: a closing tag typed by hand
+// (</tr>) moves back to line up with its opening tag.
+const HTML_INDENT = {
+  increaseIndentPattern: /<(?!\?|(?:area|base|br|col|frame|hr|html|img|input|keygen|link|menuitem|meta|param|source|track|wbr)\b|[^>]*\/>)([-_.A-Za-z0-9]+)(?=\s|>)\b[^>]*>(?!.*<\/\1>)|<!--(?!.*-->)|\{[^}"']*$/i,
+  decreaseIndentPattern: /^\s*(<\/(?!html)[-_.A-Za-z0-9]+\b[^>]*>|-->|\})/i,
+};
+monaco.languages.setLanguageConfiguration('html', { indentationRules: HTML_INDENT });
+
+// In .php files: the same, Enter between <p> and </p> works as in .html files, and the HTML
+// parts get HTML's suggestions. (Monaco's PHP knows only the PHP.)
+const OPEN_TAG = '<(?!(?:' + VOID_TAGS.join('|') + ')\\b)[a-zA-Z][\\w:.-]*(?:\\s[^<>]*)?(?<!/)>\\s*$';
+monaco.languages.setLanguageConfiguration('php', { indentationRules: HTML_INDENT, onEnterRules: [
+  { beforeText: new RegExp(OPEN_TAG, 'i'), afterText: /^<\/[a-zA-Z][\w:.-]*\s*>/i, action: { indentAction: monaco.languages.IndentAction.IndentOutdent } },
+  { beforeText: new RegExp(OPEN_TAG, 'i'), action: { indentAction: monaco.languages.IndentAction.Indent } },
+] });
+monacoHtml.registerHTMLLanguageService('php', { suggest: {}, data: { useDefaultDataProvider: true } },
+                                       { completionItems: true, hovers: true });
+
+// The PHP functions and words beginners use most, offered inside <?php ... ?>. (Variables already
+// in the file come from Monaco's own word suggestions.)
 const PHP_WORDS = (
   'echo print if else elseif endif foreach endforeach as for while do switch case break continue default ' +
   'function return isset unset empty array list true false null include include_once require require_once ' +
@@ -1888,77 +1717,69 @@ const PHP_WORDS = (
   'scandir basename dirname header setcookie session_start session_destroy filter_var password_hash ' +
   'password_verify md5 uniqid mysqli_connect mysqli_query mysqli_fetch_assoc mysqli_close ' +
   '$_GET $_POST $_REQUEST $_SERVER $_SESSION $_COOKIE $_FILES').split(' ');
-
-function phpHint(ed) {
-  const c = ed.getCursor();
-  const m = /[$\w]+$/.exec(ed.getLine(c.line).slice(0, c.ch));
-  if (!m) return null;
-  const word = m[0], lw = word.toLowerCase();
-  const vars = ed.getValue().match(/\$[A-Za-z_]\w*/g) || [];
-  const seen = new Set(), list = [];
-  for (const w of [...vars, ...PHP_WORDS]) {
-    if (w !== word && !seen.has(w) && w.toLowerCase().startsWith(lw)) { seen.add(w); list.push(w); }
-  }
-  return list.length ? { list: list.slice(0, 50), from: CodeMirror.Pos(c.line, c.ch - word.length), to: c } : null;
-}
-
-function innerModeName(ed) { return ed.getModeAt(ed.getCursor()).name; }
-
-// The built-in lists are alphabetical, so "<di" offers the old <dir> before <div>. Put the
-// things a beginner actually uses first; the rest keep their order after them.
-const COMMON = ['class', 'id', 'href', 'src', 'alt', 'type', 'name', 'value', 'placeholder', 'width', 'height',
-  'div', 'p', 'a', 'img', 'span', 'h1', 'h2', 'h3', 'ul', 'ol', 'li', 'button', 'input', 'form',
-  'label', 'br', 'hr', 'strong', 'em', 'table', 'tr', 'td', 'th', 'section', 'header', 'footer', 'nav', 'main',
-  'link', 'meta', 'script', 'style', 'title', 'head', 'body', 'html', 'select', 'option', 'textarea', 'rel', 'target',
-  'color', 'background', 'background-color', 'margin', 'padding', 'border', 'font-size', 'font-family', 'font-weight',
-  'text-align', 'display', 'flex', 'grid', 'none', 'block', 'center', 'bold', 'auto',
-  'red', 'blue', 'green', 'black', 'white', 'yellow', 'orange', 'purple', 'pink', 'gray', 'grey', 'brown'];
-const commonRank = new Map(COMMON.map((w, i) => [w, i]));
-function rankCommon(result) {
-  if (!result || !Array.isArray(result.list)) return result;
-  const rank = (item) => {
-    const word = (typeof item === 'string' ? item : item.text).replace(/^<\/?/, '').replace(/[=">]+$/, '');
-    return commonRank.has(word) ? commonRank.get(word) : COMMON.length;
-  };
-  result.list = result.list.map((item, i) => [item, i])
-    .sort((x, y) => (rank(x[0]) - rank(y[0])) || (x[1] - y[1])).map(([item]) => item);
-  return result;
-}
-
-function smartHint(ed, opts) {
-  if (!cur || ext(cur.path) === 'json') return null;
-  switch (innerModeName(ed)) {
-    case 'xml': return rankCommon(CodeMirror.hint.html(ed, opts));
-    case 'css': return rankCommon(CodeMirror.hint.css(ed, opts));
-    case 'javascript': return CodeMirror.hint.javascript(ed, opts);
-    case 'clike': case 'php': return phpHint(ed);
-    default: return null;
-  }
-}
-
-function openHints(ed) {
-  ed.showHint({ hint: smartHint, completeSingle: false });
-}
-
-cm.on('inputRead', (ed, change) => {
-  if (helpers.suggest !== 'typing' || ed.state.completionActive || change.origin !== '+input') return;
-  const typed = change.text.join('\n');
-  if (typed.length !== 1) return;                      // a key press, not a paste
-  const inner = innerModeName(ed);
-  const tok = ed.getTokenAt(ed.getCursor());
-  if (inner !== 'xml' && tok.type && /\b(comment|string)\b/.test(tok.type)) return;
-  // In HTML, only inside a tag (<div cl...) or right after "<"; in plain text it would pop up on every word.
-  if (inner === 'xml' && typed !== '<' && !/\btag\b/.test(tok.type || '')
-      && !CodeMirror.innerMode(ed.getMode(), tok.state).state.tagName) return;
-  const triggers = inner === 'xml' ? /[\w<\/ -]/ : inner === 'css' ? /[\w :-]/ : /[\w$.]/;
-  if (triggers.test(typed)) openHints(ed);
+monaco.languages.registerCompletionItemProvider('php', {
+  provideCompletionItems(model, pos) {
+    if (!inPhpCode(textBefore(model, pos))) return { suggestions: [] };
+    const w = model.getWordUntilPosition(pos);
+    const range = new monaco.Range(pos.lineNumber, w.startColumn, pos.lineNumber, w.endColumn);
+    const kind = monaco.languages.CompletionItemKind;
+    return { suggestions: PHP_WORDS.map((word) => ({ label: word, insertText: word, range,
+      kind: word.startsWith('$') ? kind.Variable : /_|^[a-z]+[a-z]$/.test(word) && word.length > 6 ? kind.Function : kind.Keyword })) };
+  },
 });
 
-let cur = null;          // { path, hash, cleanGen }
-let saving = false;
-let lintMark = null;
+// Emmet's HTML abbreviations only where HTML goes: not in <?php ... ?>, <script> or <style>.
+const htmlOnly = { ...monaco, languages: { ...monaco.languages,
+  registerCompletionItemProvider: (lang, p) => monaco.languages.registerCompletionItemProvider(lang, { ...p,
+    provideCompletionItems: (model, pos, ...rest) => inHtml(model, textBefore(model, pos)) ? p.provideCompletionItems(model, pos, ...rest) : undefined }) } };
+let emmetOff = null;
+function applyHelpers() {
+  const h = helpers, close = h.closeBrackets ? 'languageDefined' : 'never';
+  editor.updateOptions({
+    lineNumbers: h.lineNumbers ? 'on' : 'off',
+    autoIndent: h.indent ? 'full' : 'none',
+    autoClosingBrackets: close, autoClosingQuotes: close, autoSurround: close,
+    matchBrackets: h.matching ? 'always' : 'never',
+    occurrencesHighlight: h.matching ? 'singleFile' : 'off', selectionHighlight: h.matching,   // other copies of the selected word
+    quickSuggestions: h.suggest === 'typing', suggestOnTriggerCharacters: h.suggest === 'typing',
+    wordBasedSuggestions: h.suggest === 'off' ? 'off' : 'matchingDocuments',
+  });
+  suggestOff.set(h.suggest === 'off');
+  if (h.suggest === 'off') editor.trigger('pagepotter', 'hideSuggestWidget', null);
+  if (h.emmet && !emmetOff) {
+    // 'standard': Emmet's other way of finding abbreviations reads Monaco internals that 0.58 changed
+    const opts = { tokenizer: 'standard' };
+    const offHtml = emmetMonaco.emmetHTML(htmlOnly, ['html', 'php'], opts), offCss = emmetMonaco.emmetCSS(monaco, ['css'], opts);
+    emmetOff = () => { offHtml(); offCss(); };
+  } else if (!h.emmet && emmetOff) { emmetOff(); emmetOff = null; }
+  $('helpBtn').textContent = 'Typing help: ' + PRESET_NAMES[h.preset];
+  for (const b of document.querySelectorAll('#presets button')) b.setAttribute('aria-pressed', String(b.dataset.preset === h.preset));
+  $('presetNote').textContent = PRESET_NOTES[h.preset];
+  for (const el of document.querySelectorAll('#helpPanel [data-h]')) {
+    if (el.type === 'checkbox') el.checked = !!h[el.dataset.h]; else el.value = h[el.dataset.h];
+  }
+  const tips = [];
+  if (h.emmet) tips.push('Emmet: type <code>!</code> or <code>ul>li*3</code>, then <kbd>Tab</kbd> picks it from the list');
+  if (h.suggest === 'typing') tips.push('Suggestions: <kbd>Enter</kbd> picks, <kbd>Esc</kbd> closes, <kbd>Ctrl+Space</kbd> opens');
+  if (h.suggest === 'key') tips.push('Suggestions: <kbd>Ctrl+Space</kbd> opens, <kbd>Enter</kbd> picks');
+  tips.push('<kbd>Ctrl+S</kbd> saves, <kbd>Ctrl+F</kbd> searches, <kbd>F1</kbd> lists all commands');
+  $('sideHint').innerHTML = tips.join('<br>');
+}
+let helpersTimer = 0;
+function setHelpers(h) {
+  helpers = h;
+  applyHelpers();
+  clearTimeout(helpersTimer);
+  helpersTimer = setTimeout(() => {
+    api('settings', { helpers }).catch((e) => setStatus('Typing help not saved: ' + e.message, 'err'));
+  }, 400);
+}
 
-const isDirty = () => !!cur && !cm.isClean(cur.cleanGen);
+let cur = null;          // { path, hash, cleanVersion }
+let saving = false;
+const lintMark = editor.createDecorationsCollection();
+
+const isDirty = () => !!cur && editor.getModel().getAlternativeVersionId() !== cur.cleanVersion;
 function updateDirty() {
   const d = isDirty();
   $('dirty').hidden = !d;
@@ -1966,22 +1787,30 @@ function updateDirty() {
   $('historyBtn').disabled = !cur;
   document.title = (d ? '● ' : '') + (cur ? cur.path.split('/').pop() + ' · ' : '') + 'pagepotter';
 }
-cm.on('change', updateDirty);
+editor.onDidChangeModelContent(updateDirty);
 
+function goToLine(line) {
+  const model = editor.getModel();
+  if (!model) return;
+  const l = Math.max(1, Math.min(model.getLineCount(), line));
+  editor.setPosition({ lineNumber: l, column: 1 });
+  editor.revealLineInCenter(l);
+  editor.focus();
+}
 function clearLint() {
-  if (lintMark !== null) { cm.removeLineClass(lintMark, 'background', 'cm-lint-line'); lintMark = null; }
+  lintMark.clear();
   $('lintBar').hidden = true;
 }
 function showLint(lint) {
   clearLint();
   if (!lint) return;
-  const line = Math.max(0, Math.min(cm.lineCount() - 1, lint.line - 1));
-  lintMark = cm.addLineClass(line, 'background', 'cm-lint-line');
+  const line = Math.max(1, Math.min(editor.getModel().getLineCount(), lint.line));
+  lintMark.set([{ range: new monaco.Range(line, 1, line, 1), options: { isWholeLine: true, className: 'pp-lint-line' } }]);
   const bar = $('lintBar');
   bar.textContent = 'PHP error on line ' + lint.line + ': ' + lint.message + '  (click to jump there)';
   const hint = hintFor(lint.message);
   if (hint) { const h = document.createElement('span'); h.className = 'hint'; h.textContent = 'Hint: ' + hint; bar.append(h); }
-  bar.onclick = () => { cm.focus(); cm.setCursor({ line, ch: 0 }); cm.scrollIntoView({ line, ch: 0 }, 80); };
+  bar.onclick = () => goToLine(line);
   bar.hidden = false;
 }
 
@@ -2041,9 +1870,10 @@ async function openFile(path, { quiet = false } = {}) {
   closeDb();
   clearLint();
   cur = { path: r.path, hash: r.hash };
-  cm.setOption('readOnly', false);
-  cm.swapDoc(CodeMirror.Doc(r.content, modeFor(r.path)));
-  cur.cleanGen = cm.changeGeneration(true);
+  const old = editor.getModel();
+  editor.setModel(monaco.editor.createModel(r.content, languageFor(r.path)));
+  if (old) old.dispose();
+  cur.cleanVersion = editor.getModel().getAlternativeVersionId();
   $('empty').hidden = true;
   $('filePath').textContent = '/' + r.path; $('filePath').classList.add('open');
   store.set('last', r.path);
@@ -2052,12 +1882,14 @@ async function openFile(path, { quiet = false } = {}) {
   renderTree(); updateDirty();
   if (isPage(r.path) && !$('preview').hidden) previewGo(r.path);
   else if (isPage(r.path)) previewPath = r.path;
-  cm.focus();
+  editor.focus();
 }
 
 function closeFile() {
   cur = null; clearLint(); closePops();
-  cm.swapDoc(CodeMirror.Doc('', 'text/plain')); cm.setOption('readOnly', 'nocursor');
+  const old = editor.getModel();
+  editor.setModel(null);
+  if (old) old.dispose();
   $('empty').hidden = false;
   $('filePath').textContent = 'no file open'; $('filePath').classList.remove('open');
   updateDirty();
@@ -2065,8 +1897,8 @@ function closeFile() {
 
 async function save(force = false) {
   if (!cur || saving) return;
-  const gen = cm.changeGeneration();
-  const content = cm.getValue();
+  const version = editor.getModel().getAlternativeVersionId();
+  const content = editor.getModel().getValue();
   const file = cur;
   saving = true; setStatus('Saving…', '', true);
   let r, conflict = false;
@@ -2083,7 +1915,7 @@ async function save(force = false) {
     return;
   }
   if (!r || cur !== file) return;
-  file.hash = r.hash; file.cleanGen = gen;
+  file.hash = r.hash; file.cleanVersion = version;
   updateDirty(); showLint(r.lint);
   if (r.lint) setStatus('Saved, but the PHP has an error (see below)', 'warn', true);
   else setStatus('Saved ' + timeNow(), 'ok');
@@ -2573,7 +2405,7 @@ function quickOpenKeys(e) {
 function pickQuickOpen(i) {
   const p = qoItems[i];
   closePops();
-  if (p) openFile(p); else if (cur) cm.focus();
+  if (p) openFile(p); else if (cur) editor.focus();
 }
 
 // ---- history ------------------------------------------------------------------------------
@@ -2608,8 +2440,10 @@ async function loadVersion(file, v) {
   if (cur !== file) return;
   closePops();
   // One ordinary change, so Ctrl+Z goes back to what was there.
-  cm.replaceRange(r.content, CodeMirror.Pos(cm.firstLine(), 0), CodeMirror.Pos(cm.lastLine()), 'restore');
-  cm.focus();
+  editor.pushUndoStop();
+  editor.executeEdits('restore', [{ range: editor.getModel().getFullModelRange(), text: r.content }]);
+  editor.pushUndoStop();
+  editor.focus();
   setStatus('Loaded the version from ' + niceTime(v.time) + '. Save to keep it, or press Ctrl+Z to go back.', 'warn', true);
 }
 
@@ -2709,9 +2543,7 @@ function logEntry(e) {
 }
 async function openAt(path, line) {
   await openFile(path);
-  if (!cur || cur.path !== path) return;
-  const l = Math.max(0, Math.min(cm.lineCount() - 1, line - 1));
-  cm.focus(); cm.setCursor({ line: l, ch: 0 }); cm.scrollIntoView({ line: l, ch: 0 }, 80);
+  if (cur && cur.path === path) goToLine(line);
 }
 function toggleDrawer() {
   const open = $('drawer').hidden;
@@ -2719,7 +2551,6 @@ function toggleDrawer() {
   $('errBtn').setAttribute('aria-expanded', String(open));
   renderLog();
   if (open) loadLog();
-  setTimeout(() => cm.refresh(), 0);
 }
 
 // ---- preview ------------------------------------------------------------------------------
@@ -2733,7 +2564,6 @@ function showPreview(on) {
     if (w) $('preview').style.width = w + 'px';
     if (!$('frame').getAttribute('src')) previewGo(previewPath || (cur && isPage(cur.path) ? cur.path : ''));
   }
-  setTimeout(() => cm.refresh(), 0);
 }
 function previewGo(path) {
   previewPath = path;
@@ -2790,7 +2620,7 @@ function layoutFrame() {
   const up = () => {
     sp.classList.remove('drag'); lay.classList.remove('dragging');
     removeEventListener('pointermove', move); removeEventListener('pointerup', up);
-    store.set('previewWidth', pv.getBoundingClientRect().width); cm.refresh();
+    store.set('previewWidth', pv.getBoundingClientRect().width);
   };
   sp.addEventListener('pointerdown', (e) => {
     e.preventDefault(); startX = e.clientX; startW = pv.getBoundingClientRect().width;
@@ -2832,7 +2662,6 @@ $('reloadBtn').onclick = reloadPreview;
 $('sideBtn').onclick = () => {
   const hide = !$('side').classList.toggle('hidden');
   $('sideBtn').setAttribute('aria-pressed', String(hide));
-  setTimeout(() => cm.refresh(), 0);
 };
 $('newFileBtn').onclick = () => newItem('file');
 $('newDirBtn').onclick = () => newItem('dir');

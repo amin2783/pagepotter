@@ -1,8 +1,28 @@
 # Changelog
 
+## v0.7.0 (2026-12-08)
+
+- The editor is [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, instead of CodeMirror 5. It knows four languages: HTML, CSS, PHP and Python. Other text files (JavaScript, JSON, plain text) open without colours or help.
+- Indenting is Monaco's own: 4 spaces, or whatever a file already uses. Enter between `<tr>` and `</tr>` puts the closing tag two lines down, lined up with the opening one, and a closing tag typed by hand moves back to line up with its opening tag, in `.php` files too.
+- Typing help starts at Beginner for a new site (a choice made before stays as it was). Intermediate and Pro close a tag as soon as its `>` is typed: `<p>` becomes `<p>|</p>`.
+- Suggestions come from Monaco and VS Code's HTML and CSS helpers: tags, attributes and their values, the closing tag after `</`, CSS properties and values, and a short description when hovering a tag or property. `.php` files get the HTML ones in their HTML parts, and PHP's common functions inside `<?php ... ?>`.
+- Emmet abbreviations show at the top of the suggestions; Tab or Enter expands them. Emmet's other actions (wrap with an abbreviation, remove a tag, and so on) are gone.
+- The keys are VS Code's; F1 lists every command with its keys.
+- The browser downloads more the first time: about 1.5 MB instead of about 0.2 MB (compressed), then keeps it until the next update. `tools/build-monaco.sh` makes the bundled copy; servers never run it.
+
 ## v0.6.2 (2026-12-08)
 
 - Closing HTML tags: tags that hold other tags (`section`, `header`, `nav`, `main`, `footer`, `ul`, `table`, `form`, `div`, ...) get their closing tag two lines down, with the cursor on an indented line between. Tags that hold text (`h1` to `h6`, `p`, `li`, `a`, `button`, ...) stay on one line. CodeMirror's own list dates from HTML 4: it split `h1` and `p` but not `section` or `nav`.
+
+### Known issues and limitations
+
+- A closing tag can end up indented one step too far, for example `</tr>` after a few `<th>` lines.
+- New lines are indented by 2 spaces, and a new site starts at the Pro typing help.
+- Barely tested on a real server so far.
+- `pagepotter update` follows the main branch, not releases.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
+- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.6.1 (2026-12-06)
 

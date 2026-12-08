@@ -6,7 +6,7 @@ Open the editor's address (for example `https://edit.example.com`) and log in. W
 
 - **Top bar:** the pagepotter name (it opens the project page in a new tab), **Files** to show or hide the file list, the site's address and the open file, then **History**, **Save**, **Preview**, **Site ↗** and **Log out**.
 - **Left: files.** Click a file to open it, a folder to open or close it. The folder you clicked last is where new files and uploads go (shown as "New files go in"). Hover a file to copy its path (⧉), rename (✎) or delete (✕) it, right-click it for everything else, and drag it onto a folder to move it there (see [Moving and copying files](#moving-and-copying-files)). **⤓ .zip** downloads the whole site. The folder **private 🔒** is for the site's data, and shows up once something is in it (see below).
-- **Middle: the code.** Under it, **Errors** lists what went wrong on the site, and **Typing help** sets how much the editor does for you.
+- **Middle: the code**, in [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code. It knows HTML, CSS, PHP and Python; other text files (JavaScript, JSON, plain text) open without colours or help. Under it, **Errors** lists what went wrong on the site, and **Typing help** sets how much the editor does for you.
 - **Right: the preview** (closed at first; open it with **Preview**). It shows the page on the real site and reloads every time you save. Drag the bar between code and preview to resize it. **Phone**, **Tablet** and **Laptop** show the page at that width (made smaller when the pane is narrower); **Fit** fills the pane. **Site ↗** opens the site in a new tab.
 
 Pictures, PDFs and other files that aren't text open in the preview. For a picture, the status line shows its size in pixels.
@@ -16,7 +16,7 @@ Pictures, PDFs and other files that aren't text open in the preview. For a pictu
 | Keys | What it does |
 |---|---|
 | Ctrl+S | save |
-| Tab | expand an Emmet abbreviation, or indent |
+| Tab | indent (or pick the highlighted suggestion, Emmet's too) |
 | Shift+Tab | un-indent |
 | Ctrl+Space | show suggestions |
 | Enter / Tab (with suggestions open) | pick the highlighted one |
@@ -25,8 +25,11 @@ Pictures, PDFs and other files that aren't text open in the preview. For a pictu
 | Ctrl+/ | comment or uncomment the line |
 | Ctrl+F | search |
 | Ctrl+G | go to line |
+| F1 | every command the editor has, with its keys |
 
 On a Mac, use Cmd instead of Ctrl.
+
+Indenting is Monaco's own: 4 spaces, or whatever a file already uses (a file indented with 2 spaces stays at 2). A closing tag typed by hand, like `</tr>`, moves back to line up with its opening tag.
 
 ## Typing help
 
@@ -42,11 +45,11 @@ On a Mac, use Cmd instead of Ctrl.
 | Suggestions | off | off | while typing |
 | Emmet | off | off | on |
 
-The code is coloured in all of them. **Beginner** types only what you type, a good way to learn the tags by heart. **Pro** is where it starts. Change any switch and it becomes **Custom**; suggestions can also come only when you press Ctrl+Space. Line numbers can be switched off in Custom, but errors name a line, so they help. The choice is saved on the server, so it's the same on every computer.
+The code is coloured in all of them. **Beginner** types only what you type, a good way to learn the tags by heart, and is where it starts. **Intermediate** closes tags as you type them (`<p>` becomes `<p>|</p>`, and Enter between the two puts the closing tag two lines down), closes brackets and quotes, and indents new lines. Change any switch and it becomes **Custom**; suggestions can also come only when you press Ctrl+Space. Line numbers can be switched off in Custom, but errors name a line, so they help. The choice is saved on the server, so it's the same on every computer.
 
 ## Emmet
 
-With Emmet on (Typing help: Pro), type an abbreviation and press Tab:
+With Emmet on (Typing help: Pro), type an abbreviation: it shows at the top of the suggestions, and Tab (or Enter) turns it into code.
 
 | Type | You get |
 |---|---|
@@ -63,12 +66,12 @@ Emmet works in `.html` and `.css` files, and in the HTML parts of `.php` files (
 
 With suggestions on, a list appears while typing:
 
-- in HTML, after `<` (tag names) and inside a tag (attributes)
+- in HTML (also in `.php` files), tag names, attributes and their values, and the closing tag after `</`
 - in CSS, property names and values
-- in JavaScript, in `.js` files and `<script>` blocks
-- in PHP, common functions and the variables already used in the file
+- in PHP code, common functions, and the variables already used in the file
+- in Python, the words already used in the file
 
-It stays out of the way in plain text, strings and comments. Ctrl+Space opens it anywhere.
+Hovering a tag or a CSS property shows what it does. Ctrl+Space opens the list by hand, unless suggestions are off.
 
 ## Saving
 
@@ -134,11 +137,11 @@ Pictures also get **<img>**, which copies a ready tag: `<img src="images/cat.png
 
 ## Keys for people who know VS Code
 
-The editor doesn't show these anywhere, so they don't get in a beginner's way, but they work:
+The editor is VS Code's, so VS Code's keys work. The editor doesn't list them, so they don't get in a beginner's way; **F1** shows every command with its keys. The ones people use most:
 
 | Keys | What it does |
 |---|---|
-| Alt+click, Ctrl+click | add a cursor |
+| Alt+click | add a cursor |
 | Shift+Alt+drag | select a box |
 | Ctrl+D | add the next copy of the selection |
 | Ctrl+Shift+L | select every copy |
@@ -151,8 +154,8 @@ The editor doesn't show these anywhere, so they don't get in a beginner's way, b
 | Ctrl+Enter, Ctrl+Shift+Enter | new line below / above |
 | Ctrl+L | select the line |
 | Ctrl+] / Ctrl+[ | indent / outdent |
-| Shift+Alt+→ / ← | grow / shrink the selection (by tags in HTML) |
-| Ctrl+Shift+\ | jump to the matching tag or bracket |
+| Shift+Alt+→ / ← | grow / shrink the selection |
+| Ctrl+Shift+\ | jump to the matching bracket |
 | Shift+Alt+A | toggle a block comment |
 | Ctrl+Shift+[ / ] | fold / unfold |
 | Alt+Z | line wrapping on or off |
@@ -160,19 +163,4 @@ The editor doesn't show these anywhere, so they don't get in a beginner's way, b
 | F3, Shift+F3 | next / previous match |
 | Ctrl+P | go to a file by typing part of its name |
 
-Emmet's actions, in HTML and CSS:
-
-| Keys | What it does |
-|---|---|
-| Ctrl+Alt+→ / ← | next / previous edit point (an empty attribute or tag) |
-| Ctrl+Shift+A | wrap the selection with an abbreviation, e.g. `ul>li*` |
-| Shift+Alt+→ / ← | select the tag around / inside the selection |
-| Ctrl+Shift+\ | go to the other tag of the pair |
-| Ctrl+Shift+; | remove a tag, keeping what's inside |
-| Ctrl+Shift+' | split or join a tag (`<p></p>` and `<p />`) |
-| Ctrl+↑ / ↓ | the number at the cursor plus / minus 1 |
-| Ctrl+Shift+Y | work out the sum at the cursor (`12*4` becomes `48`) |
-| Ctrl+Shift+. / , | select the next / previous part (a tag, attribute or value) |
-| Shift+Alt+A | comment the tag or CSS rule out, or back in |
-
-On a Mac, use Cmd instead of Ctrl, except in Ctrl+Alt+→ / ← and Ctrl+↑ / ↓ (macOS keeps some of those for itself).
+On a Mac, use Cmd instead of Ctrl, and Option instead of Alt.

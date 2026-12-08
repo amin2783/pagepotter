@@ -7,9 +7,9 @@ A small website and an in-browser code editor on your own server, for people lea
   <img alt="The pagepotter editor: file list on the left, HTML in the middle, the live page on the right" src="docs/screenshot-light.png">
 </picture>
 
-pagepotter turns a cheap VPS into a real website plus a simple editor for it. The learner opens the editor in a browser, writes HTML, CSS, JavaScript or PHP, presses Ctrl+S, and the change is live on a real domain. Nothing to install on their computer, no FTP, no build step.
+pagepotter turns a cheap VPS into a real website plus a simple editor for it. The learner opens the editor in a browser, writes HTML, CSS, PHP or Python, presses Ctrl+S, and the change is live on a real domain. Nothing to install on their computer, no FTP, no build step.
 
-It is meant to stay small. The editor is one PHP file and a bundled copy of CodeMirror; setup is one Python file that needs nothing beyond what certbot already installs.
+It is meant to stay small. The editor is one PHP file and a bundled copy of Monaco, the code editor inside VS Code; setup is one Python file that needs nothing beyond what certbot already installs.
 
 ## What you get
 
@@ -18,9 +18,9 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Code
 - **Packages** listed in `composer.json` or `requirements.txt`, installed a few seconds after the list is saved.
 - **The editor** at `https://edit.example.com`:
   - a file list with new file, new folder, rename/move, delete and upload (or drag files onto it)
-  - syntax highlighting, auto-closing tags and brackets, search with Ctrl+F
+  - [Monaco](https://microsoft.github.io/monaco-editor/), the code editor inside VS Code, for HTML, CSS, PHP and Python: colours, indenting, closing tags and brackets, search with Ctrl+F, and VS Code's keys
   - [Emmet](https://emmet.io): type `ul>li*3`, press Tab
-  - autocomplete for HTML, CSS, JavaScript and PHP, with the things beginners use first at the top
+  - suggestions for HTML, CSS and PHP while typing
   - Ctrl+S saves in place and warns if the file was changed somewhere else in the meantime
   - a PHP syntax check on every save that highlights the line with the mistake, with a hint in plain English
   - **typing help** from Beginner (the editor types only what you type) to Pro (suggestions and Emmet)
@@ -55,7 +55,7 @@ Measured with Ubuntu 24.04's packages: the disk sizes are what setup installs on
 
 | Part | Disk | Notes |
 |---|---|---|
-| pagepotter itself | 3 MB | the command, the editor and its libraries, with git's history |
+| pagepotter itself | 10 MB | the command, the editor and Monaco, with git's history |
 | nginx | 1.5 MB | |
 | PHP 8.3 | 23 MB | php-fpm and the command line |
 | certbot | 8.5 MB | |
@@ -87,6 +87,8 @@ So a PHP site with setup's defaults (the extensions and composer) takes about 60
 | certbot | 45 MB | a few seconds, twice a day, when it checks the certificates |
 | package installs | 50 MB | with pip, more with composer; capped at 512 MB |
 
+The editor runs in the learner's browser, so the server only sends it: about 1.5 MB the first time (compressed), after which the browser keeps it until pagepotter's next update. In the browser it needs about as much as a busy web page, so any laptop or desktop handles it; phones can open it, but Monaco isn't made for typing on them.
+
 When nobody is editing or visiting, nginx and php-fpm take about 16 MB together; while the learner edits a PHP site, about 40 MB. A server that already runs nginx or php-fpm for other sites shares them. Another learner on the same server adds only their own PHP processes while they work, and their Python app if they have one.
 
 ## Install
@@ -113,14 +115,14 @@ sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 ## Documentation
 
 - [Setup](docs/setup.md): requirements, questions, files, existing sites, troubleshooting
-- [Using the editor](docs/editor.md): keys, Emmet, autocomplete, preview
+- [Using the editor](docs/editor.md): keys, Emmet, suggestions, preview
 - [Security](docs/security.md): what protects what, and what isn't covered
 - [Roadmap](docs/roadmap.md): what comes next, and what won't
 
 ## Status
 
-Version 0.6.2. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
+Version 0.7.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
 
 ## License
 
-[MIT](LICENSE). The bundled [CodeMirror 5](https://codemirror.net/5/) and [Emmet plugin for CodeMirror](https://github.com/emmetio/codemirror-plugin) are MIT licensed too; their license files are next to them in `editor/assets/`.
+[MIT](LICENSE). The bundled [Monaco editor](https://github.com/microsoft/monaco-editor), [Emmet](https://github.com/emmetio/emmet) and [emmet-monaco-es](https://github.com/troy351/emmet-monaco-es) are MIT licensed too; their license files are next to them in `editor/assets/`, and `tools/build-monaco.sh` shows how that copy was made.
