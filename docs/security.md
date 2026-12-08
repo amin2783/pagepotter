@@ -19,11 +19,10 @@ pagepotter puts a code editor on the internet and runs a beginner's PHP on the s
 - **PHP and Python run as `pagepotter-site`**, a user with no login that can read the site's files and write only in its `private/` folder (an ACL gives it that), which visitors can't open. PHP stays inside the site folder (`open_basedir`), shell functions and `putenv` are disabled, and each request is limited to 30 seconds and 64 MB.
 - **The Python app** runs as a systemd service with the system read-only (`ProtectSystem=strict`), home folders hidden, its own `/tmp`, no way to gain privileges, 256 MB of memory and half a CPU; it can write only `private/` and its log.
 - **Package installs** run as the owner of the site's files, in a systemd sandbox that can write only the site folder, the site's Python environment and its own state, with memory, CPU and time limits. composer runs without scripts or plugins. The packages themselves are code from strangers (Packagist, PyPI), as everywhere else.
-- **Nightly copies** of the site are made by a systemd service that runs as root (to read every site's `private/`) but can only read files, has no network, and may write only in `/var/backups/pagepotter-sites/`. Each site's copies are in a folder of its own that only root and that site's editor can read.
+- **Nightly copies** of the site are made by a systemd service that runs as root (to read every site's `private/`) but can only read files, has no network, and may write only in `/var/backups/pagepotter-sites/`. Only root and the editor can read the copies.
 - **MariaDB** only listens on the server itself. Each site gets its own database and user; the login is in `private/database.txt`, which visitors can't open.
 - **Errors are shown on the page** (`display_errors` on), because that's how beginners find their mistakes. They also go to `/var/log/pagepotter/site-php.log`, which only the site's PHP (to write) and the editor (to show them) can open. That also means visitors can see error messages, including file paths. Fine for a learning site. If the site becomes something real, start its PHP files with `ini_set('display_errors', '0');` (pagepotter writes its pool file again on every setup and update, so changes there don't last).
 - **Never served:** dotfiles (`.git`, `.env`, ...), `private/`, `.py` files, `vendor/`, `composer.json`, `composer.lock` and `requirements.txt`.
-- **More than one learner:** each has its own users, php-fpm pools, editor domain, login and folders, and an editor can only open its own site's folder.
 
 ## Not covered
 

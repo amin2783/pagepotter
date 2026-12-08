@@ -33,17 +33,16 @@ It is meant to stay small. The editor is one PHP file and a bundled copy of Mona
   - a login page with "Remember me for 30 days", so a computer stays logged in (untick it on a shared computer)
 - **HTTPS** for both, from Let's Encrypt, renewed automatically.
 - **Isolation**: the learner's code runs as its own user, can only write in `private/`, and PHP can only see the site's folder. The editor can't touch anything outside it either.
-- **More than one learner** if you like: running setup again adds another site with its own editor.
 - **Search engines** stay away from the editor. Setup asks whether they may find the site.
 
 ## Who it's for
 
-People starting out with web development, and the parents, teachers or mentors who set up a server for them. If you already use VS Code and Git, you don't need this. It is not a hosting panel either: one site and one editor per learner, and a few learners at most on a server.
+People starting out with web development, and the parents, teachers or mentors who set up a server for them. If you already use VS Code and Git, you don't need this. It is not a hosting panel either: one server, one site, one editor. A second learner gets a second server (a free one works, see below).
 
 ## What you need
 
-- A server running **Ubuntu 24.04 or 26.04**, or **Debian 12 or 13**, with root access. A 1 GB VPS is plenty (see [How much it uses](#how-much-it-uses)).
-- **Two domain names** pointing at the server: one for the site, one for the editor (for example `example.com` and `edit.example.com`). Free subdomains from [DuckDNS](https://www.duckdns.org) work fine.
+- A server running **Ubuntu 24.04 or 26.04**, or **Debian 12 or 13**, with root access and a public IP address. A 1 GB VPS is plenty (see [How much it uses](#how-much-it-uses)). The free small VMs of Google Cloud and Oracle Cloud work too, so with a DuckDNS name the whole thing can cost nothing.
+- **A domain name** pointing at the server, for example `example.com`. The editor goes on `edit.example.com`, so that name has to point there too. A free name from [DuckDNS](https://www.duckdns.org) works: `myname.duckdns.org`, with the editor at `edit.myname.duckdns.org`, which DuckDNS answers by itself.
 - Ports 80 and 443 open.
 
 It can share a server with other websites: it adds its own nginx files, backs up the rest first, and leaves them alone. If another nginx file already serves one of its domains, setup asks before taking that domain over.
@@ -100,7 +99,7 @@ sudo git clone https://github.com/amin2783/pagepotter.git /opt/pagepotter
 sudo bash /opt/pagepotter/setup.sh
 ```
 
-Setup asks for the two domains and a username and password for the editor. It shows the rest of its settings (PHP with the common extensions, the site folder, search engines kept out, and so on), and you can change them or press Enter. Then it installs what's missing (nginx, PHP, certbot), gets the certificates, and checks that everything answers. It takes a few minutes.
+Setup asks for the domain and a username and password for the editor. It shows the rest of its settings (the editor at `edit.<domain>`, PHP with the common extensions, the site folder, search engines kept out, and so on), and you can change them or press Enter. Then it installs what's missing (nginx, PHP, certbot), gets the certificates, and checks that everything answers. It takes a few minutes.
 
 [docs/setup.md](docs/setup.md) lists everything it asks, does and touches.
 
@@ -109,7 +108,7 @@ Setup asks for the two domains and a username and password for the editor. It sh
 ```bash
 sudo pagepotter status      # what's set up, and whether the site and the editor answer
 sudo pagepotter update      # get the newest version and set it up again, no questions
-sudo pagepotter setup       # change an answer (Enter keeps the others), or add another learner
+sudo pagepotter setup       # change an answer (Enter keeps the others)
 sudo pagepotter password    # new editor login; logs out every browser
 sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 ```
@@ -123,7 +122,7 @@ sudo pagepotter uninstall   # remove pagepotter; the site's files are kept
 
 ## Status
 
-Version 0.9.1. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
+Version 0.10.0. It grew out of an editor built for one learner, but it is young: expect rough edges, and please [open an issue](https://github.com/amin2783/pagepotter/issues) when something breaks.
 
 ## License
 

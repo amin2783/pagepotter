@@ -1,8 +1,23 @@
 # Changelog
 
+## v0.10.0 (2026-12-08)
+
+- One domain is enough: setup asks for the site's domain and puts the editor on `edit.<that domain>`. A free DuckDNS name covers both, because DuckDNS answers `edit.myname.duckdns.org` by itself; with your own domain, add a record for `edit` (or `*`). The editor's domain is still in the settings, to put it somewhere else, and one chosen before stays.
+- One site per server: the numbered learners (`pagepotter-2`, ...) are gone, and so are "Which site?" and picking a site by its domain. A second learner gets a second server; small cloud VMs are free, and the docs say where.
+- **Note:** pagepotter 0.4.0 to 0.9.1 could set up more than one learner on a server; 0.10.0 and later versions can't. A server with several learners has to stay on 0.9.1 (`sudo git -C /opt/pagepotter checkout v0.9.1`).
+
 ## v0.9.1 (2026-12-08)
 
 - Typing help's Beginner is quieter: no pop-ups when the mouse rests on a tag or property, no argument hints while typing a function call, and no "F1 lists all commands" tip. Intermediate and Pro keep them.
+
+### Known issues and limitations
+
+- Setup asks for two domains, though the editor's is almost always `edit.` plus the site's.
+- More than one learner per server makes setup, status and uninstall ask which site, for a case few installs have.
+- The nightly copies and the shorter setup haven't run on a real server yet.
+- The server needs a public IP address; there's no tunnel for servers behind NAT.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- One editor login per site, and no two-factor login.
 
 ## v0.9.0 (2026-12-08)
 

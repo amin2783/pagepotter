@@ -1,6 +1,6 @@
 # Setup
 
-pagepotter turns a Debian or Ubuntu server into a site plus an editor for it, or a few of them, one per learner. It lives in `/opt/pagepotter` and is run with the `pagepotter` command, as root.
+pagepotter turns a Debian or Ubuntu server into a site plus an editor for it: one site per server. It lives in `/opt/pagepotter` and is run with the `pagepotter` command, as root.
 
 ```bash
 sudo git clone https://github.com/amin2783/pagepotter.git /opt/pagepotter
@@ -11,36 +11,33 @@ sudo bash /opt/pagepotter/setup.sh
 
 | Command | What it does |
 |---|---|
-| `sudo pagepotter setup` | asks for the two domains, shows the settings, then sets everything up. Running it again is safe: press Enter to keep an answer, or change the settings. It also adds another learner (see below). |
+| `sudo pagepotter setup` | asks for the domain, shows the settings, then sets everything up. Running it again is safe: press Enter to keep an answer, or change the settings. |
 | `sudo pagepotter update` | gets the newest pagepotter with `git pull` and sets everything up again with the same answers, without questions. If there's nothing new, it says so and asks whether to reinstall anyway. |
 | `sudo pagepotter status` | shows the answers and the nightly backups, and checks that each site and editor answers, and how long the certificates have left |
 | `sudo pagepotter password` | gives an editor a new login; every browser has to log in again |
-| `sudo pagepotter uninstall` | removes a learner's editor and site, or pagepotter itself; the sites' files are never deleted |
+| `sudo pagepotter uninstall` | removes pagepotter and the editor, and, if you like, stops serving the site; the site's files are never deleted |
 | `sudo pagepotter apply` | sets everything up again from the last answers, without questions (after a PHP upgrade, for example) |
 
-With more than one learner, `setup`, `password` and `uninstall` ask which site, or take its domain: `sudo pagepotter password example.com`.
 
 The command is one Python file with no packages to install: Python is already on the server, because certbot is written in it.
 
 ## Before you start
 
-- **Server**: Ubuntu 24.04 or 26.04, or Debian 12 or 13. Others may work; setup warns and asks before trying. 1 GB of memory is plenty for a site or two (MariaDB takes about 100 MB more).
-- **Two domains**, both pointing at the server's IP address (an `A` record each):
-  - one for the website, e.g. `example.com`
-  - one for the editor, e.g. `edit.example.com`
+- **Server**: Ubuntu 24.04 or 26.04, or Debian 12 or 13. Others may work; setup warns and asks before trying. 1 GB of memory is plenty (MariaDB takes about 100 MB more). No server yet? The free small VMs of Google Cloud (e2-micro) and Oracle Cloud (Always Free) come with a public IP address and work; check the provider's current free offer.
+- **A domain** pointing at the server's IP address, e.g. `example.com`. The editor goes on `edit.example.com`, which has to point at the server too: with your own domain, add an `A` record for `edit` (or `*`). A free name from [DuckDNS](https://www.duckdns.org) needs nothing more: `myname.duckdns.org` also answers for `edit.myname.duckdns.org`.
 
-  The editor needs its own domain so that JavaScript on the learner's site can never reach the editor (see [security](security.md)). Free subdomains from [DuckDNS](https://www.duckdns.org) are fine for both.
+  The editor needs a name of its own so that JavaScript on the learner's site can never reach the editor (see [security](security.md)). To put it somewhere else, answer `y` at *Change any of these?*.
 - **Ports 80 and 443** reachable from the internet. With `ufw`, for example: `sudo ufw allow 'Nginx Full'` (after nginx is installed).
 
 ## What it asks
 
-Setup asks for the two domains, then shows the settings it will use and asks **Change any of these?** (Enter means no). The first time, those are the defaults below; later, the last answers. Only a `y` brings the other questions.
+Setup asks for the domain, then shows the settings it will use and asks **Change any of these?** (Enter means no). The first time, those are the defaults below; later, the last answers. Only a `y` brings the other questions.
 
 | Question | Default | Notes |
 |---|---|---|
 | Domain for the website | | |
-| Domain for the editor | `edit.<website domain>` | must be different from the website's, and point at this server too |
 | *Change any of these?* | no | with `y`, the questions below |
+| Domain for the editor | `edit.<website domain>` | must be different from the website's, and point at this server too |
 | Folder for the website's files | `/var/www/<website domain>` | created if it doesn't exist |
 | Run PHP on the site? | yes | |
 | Install the common PHP extensions? | yes | only asked with PHP: `mbstring`, `gd`, `curl`, `xml`, `zip`, `sqlite3` (php-fpm leaves them out; most tutorials use them). They're installed for every PHP on the server. |
@@ -119,7 +116,7 @@ composer can't install PHP extensions; those come from the server's packages, wh
 
 Every night, between 3:30 and 4:30, a systemd timer copies each site's folder to `/var/backups/pagepotter-sites/pagepotter/<date>.tar.gz` and keeps the last 7. `private/` is in it (the site's database, say); `vendor/` isn't, because composer installs it again from `composer.json`. If the server was off at that time, the copy is made after it starts.
 
-The learner gets files back in the editor: **Backups** lists the copies, opens one to put single files back, or downloads it as a `.zip`. Each site's copies can be read by its own editor and by root, nobody else. On the server they're ordinary `.tar.gz` files:
+The learner gets files back in the editor: **Backups** lists the copies, opens one to put single files back, or downloads it as a `.zip`. The copies can be read by the editor and by root, nobody else. On the server they're ordinary `.tar.gz` files:
 
 ```bash
 sudo ls /var/backups/pagepotter-sites/pagepotter/
@@ -128,14 +125,6 @@ sudo tar -xzf /var/backups/pagepotter-sites/pagepotter/2026-12-08.tar.gz -C /tmp
 ```
 
 The copies live on the same disk as the site, so they protect against mistakes, not against losing the server: for that, keep a `.zip` somewhere else too. A copy takes about as much disk as the site (compressed), seven times. `sudo pagepotter backup-sites` makes one right away.
-
-## More than one learner
-
-Run `sudo pagepotter setup` again and pick `+` at "Which site" to add another learner: another site with its own domains, folder, editor, login and users. Each learner is kept apart from the others like a site from the rest of the server.
-
-The first learner is `pagepotter` in every name; the next ones are `pagepotter-2`, `pagepotter-3` and so on: users `pagepotter-2` and `pagepotter-2-site`, settings in `/etc/pagepotter-2/`, the editor's data in `/var/lib/pagepotter-2/`, logs in `/var/log/pagepotter-2/`, nginx files and php-fpm pools called `pagepotter-2-site` and `pagepotter-2-editor`.
-
-`update`, `apply` and `status` handle all of them. `uninstall` asks which one; while other learners stay, removing one takes its site out of nginx along with its editor (the files stay).
 
 ## If nginx already serves one of the domains
 
@@ -148,8 +137,6 @@ Say your site has been running for a while with its own nginx file. pagepotter c
 - pagepotter only takes over a file whose every domain is one of its two, and never nginx's default site. If the file also serves something else, setup stops and says which line to change.
 
 ## Files and folders
-
-For the first learner (the others have `pagepotter-2` and so on in the same places):
 
 | Path | What |
 |---|---|
@@ -175,7 +162,7 @@ For the first learner (the others have `pagepotter-2` and so on in the same plac
 | `/var/www/pagepotter-acme/` | where certbot puts its domain checks |
 | `/var/backups/pagepotter/` | backups of the settings from each run (the newest 20) |
 | `/var/backups/pagepotter-sites/pagepotter/` | the nightly copies of the site's files (the last 7) |
-| `/etc/systemd/system/pagepotter-backup.timer`, `.service` | makes those copies (one for all learners) |
+| `/etc/systemd/system/pagepotter-backup.timer`, `.service` | makes those copies |
 
 ## Uploading files another way
 
