@@ -108,24 +108,35 @@ class Stop(Exception):
     """Ends the command with a message for the person running it (exit code 1)."""
 
 
-def ask(question, default=''):
-    hint = f' [{default}]' if default else ''
+def typed(prompt, secret=False):
+    """One line from the terminal. Ctrl+D stops the command: questions always come before
+    anything is changed. Bytes that aren't text come back as something no question accepts."""
     try:
-        answer = input(f'   {question}{hint}: ').strip()
+        line = getpass.getpass(prompt) if secret else input(prompt)
     except EOFError:
         print()
-        answer = ''
-    return answer or default
+        raise Stop('stopped (Ctrl+D); nothing was changed') from None
+    except UnicodeDecodeError:
+        return '\ufffd'
+    return line if secret else line.strip()
+
+
+def ask(question, default=''):
+    hint = f' [{default}]' if default else ''
+    return typed(f'   {question}{hint}: ') or default
 
 
 def ask_yn(question, default):
     hint = '[Y/n]' if default else '[y/N]'
-    try:
-        answer = input(f'   {question} {hint}: ').strip().lower()
-    except EOFError:
-        print()
-        answer = ''
-    return default if not answer else answer.startswith('y')
+    while True:
+        answer = typed(f'   {question} {hint}: ').lower()
+        if not answer:
+            return default
+        if answer in ('y', 'yes'):
+            return True
+        if answer in ('n', 'no'):
+            return False
+        warn('type y or n (or press Enter for the one in capitals)')
 
 
 def need_root():
@@ -1152,11 +1163,11 @@ def ask_login():
             break
         warn('use only letters, digits, . _ -')
     while True:
-        password = getpass.getpass('   Editor password (8+ characters): ')
+        password = typed('   Editor password (8+ characters): ', secret=True)
         if len(password) < 8:
             warn('too short')
             continue
-        if getpass.getpass('   Same password again: ') == password:
+        if typed('   Same password again: ', secret=True) == password:
             return user, password
         warn("they don't match, try again")
 

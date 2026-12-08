@@ -1,10 +1,22 @@
 # Changelog
 
+## v0.10.1 (2026-12-08)
+
+- Setup's yes/no questions take only y, yes, n or no (or Enter for the default) and ask again otherwise. Before, anything that wasn't a "y" counted as no, so a typo at "Go ahead?" quietly cancelled setup. Ctrl+D at any question stops the command with a short message instead of taking the default (or, at the password, a Python error), and characters the terminal sends garbled are asked again.
+
 ## v0.10.0 (2026-12-08)
 
 - One domain is enough: setup asks for the site's domain and puts the editor on `edit.<that domain>`. A free DuckDNS name covers both, because DuckDNS answers `edit.myname.duckdns.org` by itself; with your own domain, add a record for `edit` (or `*`). The editor's domain is still in the settings, to put it somewhere else, and one chosen before stays.
 - One site per server: the numbered learners (`pagepotter-2`, ...) are gone, and so are "Which site?" and picking a site by its domain. A second learner gets a second server; small cloud VMs are free, and the docs say where.
 - **Note:** pagepotter 0.4.0 to 0.9.1 could set up more than one learner on a server; 0.10.0 and later versions can't. A server with several learners has to stay on 0.9.1 (`sudo git -C /opt/pagepotter checkout v0.9.1`).
+
+### Known issues and limitations
+
+- Anything but "y" at a yes/no question counts as no, so a typo can cancel setup or a takeover without a word; Ctrl+D at the password question ends in a Python error.
+- Hasn't run on a real server yet in this form (one site, one domain).
+- The server needs a public IP address; there's no tunnel for servers behind NAT.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- One editor login, and no two-factor login.
 
 ## v0.9.1 (2026-12-08)
 
