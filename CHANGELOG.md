@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.1 (2026-12-08)
+
+- Typing help's Beginner is quieter: no pop-ups when the mouse rests on a tag or property, no argument hints while typing a function call, and no "F1 lists all commands" tip. Intermediate and Pro keep them.
+
 ## v0.9.0 (2026-12-08)
 
 - Setup asks less: the two domains (the editor's defaults to `edit.` plus the site's), then it shows the settings it will use and asks "Change any of these?". Pressing Enter keeps them: PHP with the common extensions, a `private/` folder, no Python, packages or MariaDB, search engines kept out. Running setup again shows the last answers the same way.
@@ -7,6 +11,15 @@
 - An HTML check on every save, next to the PHP one: a tag that's never closed, a closing tag with nothing to close, or an `<img>` without `alt` shows in the red bar with its line. Tags HTML lets you leave open (`<p>`, `<li>`, `<td>`, ...) don't count.
 - The whole editor and its login page are in GitHub's colours now, not just the code, and a **Theme** switch at the bottom picks light, dark or auto (like the computer). The choice is kept in a cookie, so the page has the right colours from the start.
 - The roadmap lists what isn't planned, with the reasons: a web page for server settings, a choice of code editors, the editor on the site's own domain, and installing by piping a script into a shell.
+
+### Known issues and limitations
+
+- Beginner shows the same pop-ups over the code as Pro (what a tag means, a function's arguments), which makes it look busier than it is.
+- The nightly copies and the shorter setup haven't run on a real server yet.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- The firewall isn't touched; ports 80 and 443 have to be opened by hand, and the server needs a public address.
+- One editor login per site, and no two-factor login.
+- The copies live on the same server as the site.
 
 ## v0.8.0 (2026-12-08)
 

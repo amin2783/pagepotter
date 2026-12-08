@@ -44,6 +44,7 @@ Indenting is Monaco's own: 4 spaces, or whatever a file already uses (a file ind
 | Highlight the matching tag or bracket | off | on | on |
 | Suggestions | off | off | while typing |
 | Emmet | off | off | on |
+| Pop-ups over the code (what a tag means, a function's arguments) | off | on | on |
 
 The code is coloured in all of them. **Beginner** types only what you type, a good way to learn the tags by heart, and is where it starts. **Intermediate** closes tags as you type them (`<p>` becomes `<p>|</p>`, and Enter between the two puts the closing tag two lines down), closes brackets and quotes, and indents new lines. Change any switch and it becomes **Custom**; suggestions can also come only when you press Ctrl+Space. Line numbers can be switched off in Custom, but errors name a line, so they help. The choice is saved on the server, so it's the same on every computer.
 

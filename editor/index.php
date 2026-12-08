@@ -1894,7 +1894,7 @@ const PRESETS = {
 const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 const PRESET_NAMES = { plain: 'Beginner', helpers: 'Intermediate', full: 'Pro', custom: 'Custom' };
 const PRESET_NOTES = {
-  plain: 'The editor types only what you type. Good for learning the tags by heart.',
+  plain: 'The editor types only what you type, and shows no pop-ups. Good for learning the tags by heart.',
   helpers: 'Indenting, and closing tags and brackets for you.',
   full: 'Everything: also suggestions while you type, and Emmet.',
   custom: 'Your own mix of the switches below.',
@@ -2030,7 +2030,10 @@ const htmlOnly = { ...monaco, languages: { ...monaco.languages,
 let emmetOff = null;
 function applyHelpers() {
   const h = helpers, close = h.closeBrackets ? 'languageDefined' : 'never';
+  const quiet = h.preset === 'plain';   // Beginner: no pop-ups over the code, nothing that looks like VS Code
   editor.updateOptions({
+    hover: { enabled: !quiet },                 // what a tag or property means, when the mouse rests on it
+    parameterHints: { enabled: !quiet },        // a function's arguments, while typing a call
     lineNumbers: h.lineNumbers ? 'on' : 'off',
     autoIndent: h.indent ? 'full' : 'none',
     autoClosingBrackets: close, autoClosingQuotes: close, autoSurround: close,
@@ -2057,7 +2060,7 @@ function applyHelpers() {
   if (h.emmet) tips.push('Emmet: type <code>!</code> or <code>ul>li*3</code>, then <kbd>Tab</kbd> picks it from the list');
   if (h.suggest === 'typing') tips.push('Suggestions: <kbd>Enter</kbd> picks, <kbd>Esc</kbd> closes, <kbd>Ctrl+Space</kbd> opens');
   if (h.suggest === 'key') tips.push('Suggestions: <kbd>Ctrl+Space</kbd> opens, <kbd>Enter</kbd> picks');
-  tips.push('<kbd>Ctrl+S</kbd> saves, <kbd>Ctrl+F</kbd> searches, <kbd>F1</kbd> lists all commands');
+  tips.push('<kbd>Ctrl+S</kbd> saves, <kbd>Ctrl+F</kbd> searches' + (quiet ? '' : ', <kbd>F1</kbd> lists all commands'));
   $('sideHint').innerHTML = tips.join('<br>');
 }
 let helpersTimer = 0;
