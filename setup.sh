@@ -15,11 +15,8 @@ set -euo pipefail
 home="${PAGEPOTTER_TEST_ROOT:-}/opt/pagepotter"   # PAGEPOTTER_TEST_ROOT: tests only (sudo never passes it on)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-case "${1:-}" in   # the options of pagepotter 0.1 still work
+case "${1:-}" in
     "") set -- setup ;;
-    --update) set -- apply ;;
-    --password) set -- password ;;
-    --uninstall) set -- uninstall ;;
     -h|--help) set -- help ;;
 esac
 
@@ -40,18 +37,10 @@ fi
 if [ "$here" != "$home" ]; then
     if [ -f "$home/pagepotter" ]; then
         echo "pagepotter is already in $home, so that copy runs (update it with: sudo pagepotter update)"
+    elif [ -e "$home" ]; then
+        echo "$home is there but isn't pagepotter; move it away first" >&2
+        exit 1
     else
-        if [ -e "$home" ]; then
-            # pagepotter 0.1 kept a copy of the editor there, and nothing else
-            for f in "$home"/* "$home"/.[!.]*; do
-                [ -e "$f" ] || continue
-                case "$(basename "$f")" in
-                    editor|editor.new|editor.old) ;;
-                    *) echo "$home has files pagepotter doesn't know ($f); move them away first" >&2; exit 1 ;;
-                esac
-            done
-            rm -rf "$home"
-        fi
         mkdir -p "$(dirname "$home")"
         cp -a "$here" "$home"
         [ -n "${PAGEPOTTER_TEST_ROOT:-}" ] || chown -R root:root "$home"

@@ -1,9 +1,41 @@
 # Changelog
 
+Each version's "Known issues and limitations" are written when the next version comes out: what that version got wrong or lacked, and the next one changes. Limits that stay are in [docs/security.md](docs/security.md) ("Not covered") and [docs/roadmap.md](docs/roadmap.md) ("Not planned").
+
+## v0.11.0 (2026-12-10)
+
+- **Tailscale Funnel**, for a computer without a public address or a domain of its own: a PC at home, a Raspberry Pi, a cloud VM behind NAT. Install Tailscale on it, then give setup the computer's Tailscale name (`machine.tailnet.ts.net`; setup shows it). The site is at `https://<that name>`, the editor at `https://<that name>:8443`, and Tailscale brings the visitors in and looks after the certificates, so there's no DNS to set up, no port to open and no certificate to renew. It hasn't run on a real Funnel yet.
+- **JavaScript errors under Errors.** Pages in the preview tell the editor about their JavaScript errors (promises that fail, too) and about pictures, scripts and stylesheets that don't load, each with a hint in plain words, and a click opens the file at the line. nginx adds the small script that reports them only when a page opens in the editor's preview; visitors get the site as it is.
+- The nightly job also checks the server: free disk space, how long the certificates have left, and whether a newer pagepotter is out (it asks GitHub). When something needs whoever looks after the server, the editor shows **⚠ Server** at the bottom, with what to run; while all is well, nothing shows. `sudo pagepotter nightly` runs the job by hand (it was `backup-sites`), and `sudo pagepotter status` says when it last ran.
+- Safer backups: SQLite databases are copied through SQLite itself, so a copy never catches one halfway through a write, and a night's copy is skipped (the older ones stay) when it would leave less than 512 MB of disk free. Folders, empty ones too, and links are kept as they are, and `vendor/` is copied too.
+- **The site's PHP has a service of its own** (`pagepotter-php.service`), held in by systemd as well as by PHP's own limits: it may write only in `private/`, its temp folder and its log, and it gets at most 320 MB of memory, 80% of a CPU and 32 processes. The editor's PHP stays in the system's php-fpm.
+- **Only signed releases:** `sudo pagepotter update` installs the newest release whose tag is signed with a key in the installed copy's `allowed_signers`, and only when it follows the installed version. Someone who got into the GitHub repository without the release key can't change servers. Before, update installed whatever was on the main branch.
+- **A smaller first download** for the editor: about 1.4 MB instead of 1.9 MB. Monaco is built without the parts nothing here uses (inline completions, code lenses, the diff editors and a few more), and nginx compresses the editor's files better, its icon font too.
+- A `404.html` at the top of the site is the page for addresses that don't exist.
+- On a server without a mail server, PHP's `mail()` sends nothing and says nothing. Those calls now show under **Errors**, with a hint to save the messages in `private/` instead.
+- The placeholder page of a new site links to MDN's "Your first website".
+- Setup no longer asks for an email address for Let's Encrypt: their expiry warnings stopped in 2025, and an address given now only goes to their mailing list.
+- **Note:** pagepotter 0.4.0 to 0.10.2 could run a Python (Flask) app and install packages from `composer.json` or `requirements.txt`; 0.11.0 and later can't. pagepotter is about HTML, CSS, JavaScript and PHP, and those two parts were the biggest and least used. `sudo pagepotter update` switches their services off (a Python app's files in `/var/lib/pagepotter-python` can then be deleted); a site that needs them should stay on 0.10.2.
+- Gone: what moved installs from pagepotter 0.1, 0.2 and 0.3 (`setup.sh --update`, `--password` and `--uninstall`, the old login and settings places, and the docs about moving).
+- For maintainers: the editor's JavaScript and CSS live in `editor/app.js` and `editor/app.css` instead of inside `index.php` (served the same way, still no build step); `tools/release.sh` makes and signs a release; and the command's tests are in `tests/` (`python3 tests/test_command.py`, no CI; where nginx is installed they also have nginx read the files pagepotter writes).
+
 ## v0.10.2 (2026-12-08)
 
 - **⤓ .zip** and **Backups** moved to the bottom of the file list, and the tips there are folded behind a **Tips** button (closed at first). The list of files gets the room.
 - The editor remembers whether the file list was hidden with **Files**, and whether the tips are open, in that browser.
+
+### Known issues and limitations
+
+- Nothing tells anyone when a nightly copy fails, the disk fills up, a certificate stops renewing or a new version is out, unless someone runs `sudo pagepotter status` on the server.
+- A nightly copy can catch a SQLite database halfway through a write, and the copies don't check for disk space first.
+- JavaScript errors only show in the browser's developer tools, where a beginner doesn't look.
+- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions, without a systemd sandbox of its own.
+- The server needs a public IP address and a domain.
+- `pagepotter update` installs whatever is on GitHub's main branch, without checking who made it.
+- The first visit to the editor downloads about 1.9 MB: nginx compresses its files only lightly, and its icon font not at all.
+- A missing address always gets nginx's own "404 Not Found" page.
+- PHP's `mail()` fails without a word on a server without a mail server.
+- Setup asks for an email address that Let's Encrypt no longer uses for expiry warnings.
 
 ## v0.10.1 (2026-12-08)
 
@@ -11,10 +43,7 @@
 
 ### Known issues and limitations
 
-- The tips under the file list are always shown and take room from the list; hiding the list with **Files** is forgotten on reload.
-- The server needs a public IP address; there's no tunnel for servers behind NAT.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- One editor login, and no two-factor login.
+- The tips under the file list are always shown and take room from the list, and hiding the list with **Files** is forgotten on reload.
 
 ## v0.10.0 (2026-12-08)
 
@@ -24,11 +53,8 @@
 
 ### Known issues and limitations
 
-- Anything but "y" at a yes/no question counts as no, so a typo can cancel setup or a takeover without a word; Ctrl+D at the password question ends in a Python error.
-- Hasn't run on a real server yet in this form (one site, one domain).
-- The server needs a public IP address; there's no tunnel for servers behind NAT.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- One editor login, and no two-factor login.
+- Anything but "y" at a yes/no question counts as no, so a typo can cancel setup or a takeover without a word.
+- Ctrl+D at a question takes its default, and at the password question it ends in a Python error, as do characters the terminal sends garbled.
 
 ## v0.9.1 (2026-12-08)
 
@@ -38,10 +64,6 @@
 
 - Setup asks for two domains, though the editor's is almost always `edit.` plus the site's.
 - More than one learner per server makes setup, status and uninstall ask which site, for a case few installs have.
-- The nightly copies and the shorter setup haven't run on a real server yet.
-- The server needs a public IP address; there's no tunnel for servers behind NAT.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- One editor login per site, and no two-factor login.
 
 ## v0.9.0 (2026-12-08)
 
@@ -54,11 +76,6 @@
 ### Known issues and limitations
 
 - Beginner shows the same pop-ups over the code as Pro (what a tag means, a function's arguments), which makes it look busier than it is.
-- The nightly copies and the shorter setup haven't run on a real server yet.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand, and the server needs a public address.
-- One editor login per site, and no two-factor login.
-- The copies live on the same server as the site.
 
 ## v0.8.0 (2026-12-08)
 
@@ -68,14 +85,9 @@
 ### Known issues and limitations
 
 - Setup asks every question, even when the defaults would do.
-- No backups of the site's files; History only covers text files saved in the editor.
+- No backups of the site's files: History only covers text files saved in the editor, so a deleted picture is gone.
 - Nothing checks HTML for unclosed tags.
 - Only the code area is in GitHub's colours (the side panels and the bar aren't), and there's no way to pick light or dark other than the computer's setting.
-- JavaScript has colours but no suggestions beyond the words in the file.
-- Barely tested on a real server so far.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login per site, and no two-factor login.
 
 ## v0.7.0 (2026-12-08)
 
@@ -90,13 +102,6 @@
 ### Known issues and limitations
 
 - JavaScript, JSON, Markdown and SQL files open as plain text, and code inside `<script>` isn't coloured.
-- Emmet's actions beyond expanding an abbreviation (wrap, remove a tag, and so on) are gone with CodeMirror.
-- The first visit downloads about 1.5 MB (compressed). Monaco isn't made for typing on phones.
-- Barely tested on a real server so far.
-- `pagepotter update` follows the main branch, not releases.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.6.2 (2026-12-08)
 
@@ -106,11 +111,6 @@
 
 - A closing tag can end up indented one step too far, for example `</tr>` after a few `<th>` lines.
 - New lines are indented by 2 spaces, and a new site starts at the Pro typing help.
-- Barely tested on a real server so far.
-- `pagepotter update` follows the main branch, not releases.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.6.1 (2026-12-06)
 
@@ -120,11 +120,6 @@
 ### Known issues and limitations
 
 - Closing an HTML tag puts `h1`, `p` and `button` on three lines but keeps `section`, `nav`, `header` and `footer` on one.
-- Barely tested on a real server so far.
-- `pagepotter update` follows the main branch, not releases.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.6.0 (2026-12-06)
 
@@ -135,11 +130,7 @@
 ### Known issues and limitations
 
 - The empty `private/` folder shows in the file list with a note under it, which confuses beginners who haven't written code that saves files yet.
-- Barely tested on a real server so far.
-- `pagepotter update` follows the main branch, not releases.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login per site, no two-factor login, and no backups of the site's files.
+- The hint for a "Permission denied" error doesn't say where the site's code can save files.
 
 ## v0.5.0 (2026-12-05)
 
@@ -159,11 +150,6 @@
 - Bots probing the site for `/.git/config`, `/.env` and similar files fill the Errors list with "access forbidden by rule" lines, up to the 200 it shows, hiding the learner's own errors.
 - The Plain typing-help preset also switches off the colours for the code.
 - The editor always keeps a computer logged in for 30 days; on a shared computer the only way out is Log out.
-- Barely tested on a real server: mostly in a sandbox with stand-ins for nginx, php-fpm, certbot, systemd and MariaDB, and in a headless browser.
-- `pagepotter update` follows the main branch, not releases.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.4.0 (2026-12-05)
 
@@ -180,14 +166,10 @@ Installs from 0.3 keep working as they are after `sudo pagepotter update`: the n
 ### Known issues and limitations
 
 - With Python on, a folder's `index.html` or `index.php` is never shown: the home page and every other folder go to the app.
-- Not yet installed on a real server: tested in a sandbox with stand-ins for nginx, php-fpm, certbot, systemd and MariaDB, with a real Flask app and real pip installs, and in a headless browser.
-- `pagepotter update` follows the main branch, not releases.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox like the Python app.
+- composer is installed without `unzip`, which it needs, and apt brings its "recommended" extras along: Python with Flask takes 36 MB instead of 6.
 - Files can only be moved by renaming them with a path, one at a time: no copying, no drag and drop, no right-click menu, and only the whole site downloads (so the files in `private/` can't be downloaded at all).
 - Emmet only expands abbreviations; its other actions (next edit point, wrap, balance, ...) have no keys.
 - No multiple cursors or other editing shortcuts beyond the basics.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login per site, no two-factor login, and no backups of the site's files.
 
 ## v0.3.0 (2026-12-05)
 
@@ -201,16 +183,9 @@ Installs from 0.3 keep working as they are after `sudo pagepotter update`: the n
 
 ### Known issues and limitations
 
-- Not yet installed on a real server: tested in a sandbox with stand-ins for nginx, php-fpm, certbot and systemd, and in a headless browser.
-- `pagepotter update` follows the main branch, not releases.
-- The site's PHP runs in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox.
 - One learner per server.
-- The site's PHP can't write anywhere, so a SQLite database or a form that saves to a file has nowhere to go.
+- The site's PHP can't write anywhere, so a SQLite database or a form that saves to a file has nowhere to go, and the editor can't open a database.
 - No Python, no packages from `composer.json` or `requirements.txt`, and no MariaDB.
-- File history keeps text files only, so a deleted picture can't be brought back.
-- The Errors list reads the newest 64 KB of each log.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login, no two-factor login, and no backups of the site's files.
 
 ## v0.2.0 (2026-12-05)
 
@@ -230,16 +205,10 @@ Servers set up with 0.1 move over by themselves: in the old clone, run `git pull
 
 ### Known issues and limitations
 
-- Not yet installed on a real server: tested in a sandbox with stand-ins for nginx, php-fpm, certbot and systemd, and in a headless browser.
-- `pagepotter update` follows the main branch, not releases, so it can bring changes that aren't released yet.
-- The editor and the site's PHP run in the system's php-fpm, held in by `open_basedir` and disabled functions rather than a systemd sandbox.
-- One learner per server.
 - The editor always helps the same amount (suggestions, Emmet, closing tags); there is no way to type plainly.
 - No file history: a bad save can only be undone with the editor's undo, and only until the page is reloaded.
 - PHP errors only show on the page itself, so a blank page or a 500 gives no clue in the editor.
-- No private place for a SQLite database, no Python, no packages from `composer.json` or `requirements.txt`, and no MariaDB.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login, no two-factor login, and no backups of the site's files.
+- The preview only shows the page at the width of its pane, and the site can't be downloaded from the editor.
 
 ## v0.1.0 (2026-12-05)
 
@@ -252,11 +221,10 @@ First public release.
 
 ### Known issues and limitations
 
-- Tested in a local sandbox and with a local browser, but not yet installed on a real server. Certificates from Let's Encrypt and living next to other sites set up by certbot's nginx plugin are the least tested parts.
-- Updating means `git pull` and running `setup.sh` through every question again (pressing Enter keeps each answer). `setup.sh` also exits with 0 when some of its final checks failed, so scripts can't tell.
+- Updating means `git pull` and running `setup.sh` through every question again (pressing Enter keeps each answer), and `setup.sh` exits with 0 even when some of its final checks failed, so scripts can't tell.
 - Each run adds a backup to `/var/backups/pagepotter/`, and none are ever removed.
 - If setup fails after it installed the new editor files, the rollback restores nginx and php-fpm but not the previous editor files.
 - When nginx already serves the website's domain, setup only adds the editor. That site's PHP still runs however it did before, without pagepotter's separate user and folder limits.
-- No packages for the learner: PHP has only the extensions php-fpm installs by default (no `mbstring`, `gd`, `curl`, SQLite or MySQL drivers), there is no Composer, and no Python.
-- The firewall isn't touched; ports 80 and 443 have to be opened by hand.
-- One editor login, no two-factor login, and no backups of the site's files.
+- The checks can run right after nginx reloads, while it still answers with the old settings.
+- `putenv` isn't disabled in the PHP pools, a known way around the disabled shell functions, and the editor's page has no Content-Security-Policy, so the preview can send the editor's tab somewhere else.
+- PHP has only the extensions php-fpm installs by default: no `mbstring`, `gd`, `curl` or SQLite.

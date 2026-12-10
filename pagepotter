@@ -36,6 +36,8 @@ import ssl
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -48,6 +50,7 @@ if not ROOT:
 os.umask(0o022)
 
 SRC = os.path.dirname(os.path.realpath(__file__))
+SIGNERS = SRC + '/allowed_signers'   # the keys releases are signed with (see cmd_update)
 CODE_DIR = '/opt/pagepotter'              # a git clone of pagepotter; the editor is served from it
 CONF_DIR = '/etc/pagepotter'              # the settings, and the nginx files pagepotter took over
 DISABLED_DIR = CONF_DIR + '/disabled'     # nginx files pagepotter took over, kept for uninstall
@@ -56,7 +59,8 @@ BACKUP_DIR = '/var/backups/pagepotter'
 KEEP_BACKUPS = 20
 SITE_BACKUP_DIR = '/var/backups/pagepotter-sites'   # a copy of the site's files every night (in pagepotter/)
 KEEP_SITE_BACKUPS = 7
-BACKUP_UNIT = 'pagepotter-backup'
+SPARE_DISK = 512 * 1024 * 1024   # a nightly copy is skipped when it would leave less free than this
+BACKUP_UNIT = 'pagepotter-backup'   # the nightly job: the copy, and the check the editor shows (health.json)
 ACME_ROOT = '/var/www/pagepotter-acme'
 LE_DIR = '/etc/letsencrypt'
 NGX_AVAIL = '/etc/nginx/sites-available'
@@ -66,19 +70,20 @@ RENEW_HOOK = LE_DIR + '/renewal-hooks/deploy/pagepotter-reload-nginx.sh'
 CMD_LINK = '/usr/local/sbin/pagepotter'
 LOGROTATE = '/etc/logrotate.d/pagepotter'
 UNIT_DIR = '/etc/systemd/system'
-# Left over from pagepotter 0.1, removed once the new layout works:
-OLD_CONFIG = '/var/lib/pagepotter/config.json'
-OLD_LOGIN = '/var/lib/pagepotter/login.json'
-OLD_UPDATE_CMD = '/usr/local/sbin/pagepotter-update'
 
 PHP_EXTRAS = ['mbstring', 'gd', 'curl', 'xml', 'zip', 'sqlite3']   # what most beginner PHP tutorials expect
 # No shell from PHP, and no putenv() (with mail() it can load any library and get around this list).
 DISABLED_FUNCS = 'exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,dl,putenv'
-ANSWER_KEYS = ['SITE_DOMAIN', 'EDITOR_DOMAIN', 'SITE_ROOT', 'OWNER', 'PHP', 'PHP_EXTRAS', 'PYTHON', 'PRIVATE',
-               'PACKAGES', 'MARIADB', 'INDEXABLE']
+ANSWER_KEYS = ['ACCESS', 'SITE_DOMAIN', 'EDITOR_DOMAIN', 'SITE_ROOT', 'OWNER', 'PHP', 'PHP_EXTRAS', 'PRIVATE',
+               'MARIADB', 'INDEXABLE']
+# ACCESS "funnel": no domain or public address of its own; Tailscale Funnel brings visitors in at
+# https://<machine>.<tailnet>.ts.net (the site) and :8443 (the editor), to these ports on 127.0.0.1.
+FUNNEL_PORTS = {'site': 41080, 'editor': 41081}
+FUNNEL_HTTPS = {'site': 443, 'editor': 8443}
 SUPPORTED_OS = {('ubuntu', '24.04'), ('ubuntu', '26.04'), ('debian', '12'), ('debian', '13')}
 OUR_POOL = re.compile(r'pagepotter-(editor|site)\.conf')
-OUR_UNIT = re.compile(r'pagepotter-(python\.service|packages\.service|packages\.path|backup\.service|backup\.timer)')
+# (python and packages: units of 0.10 and older, which the next apply switches off)
+OUR_UNIT = re.compile(r'pagepotter-(php\.service|backup\.(service|timer)|python\.service|packages\.(path|service))')
 
 # --- output and questions ------------------------------------------------------------------
 if sys.stdout.isatty():
@@ -159,15 +164,17 @@ def P(path):
     return ROOT + path
 
 
-def run(cmd, check=True, capture=False, merge=False, input=None, env=None):
+def run(cmd, check=True, capture=False, merge=False, input=None, env=None, timeout=None):
     """Run a command. capture: return its output instead of showing it (merge: with its errors).
-    check: stop when it fails. env: extra environment variables."""
+    check: stop when it fails. env: extra environment variables. timeout: seconds (then exit 124)."""
     try:
         r = subprocess.run(cmd, input=input, text=True, env={**os.environ, **env} if env else None,
                            stdout=subprocess.PIPE if capture else None,
-                           stderr=subprocess.STDOUT if merge else None)
+                           stderr=subprocess.STDOUT if merge else None, timeout=timeout)
     except FileNotFoundError:
         r = subprocess.CompletedProcess(cmd, 127, '', '')
+    except subprocess.TimeoutExpired:
+        r = subprocess.CompletedProcess(cmd, 124, '', '')
     if check and r.returncode != 0:
         detail = (r.stdout or '').strip()
         raise Stop(' '.join(cmd) + ' failed' + (':\n' + detail if detail else ''))
@@ -180,8 +187,9 @@ def out(cmd):
     return r.stdout.strip() if r.returncode == 0 else ''
 
 
-def git(*args, check=True):
-    return run(['git', '-c', 'safe.directory=' + SRC, '-C', SRC, *args], check=check, capture=True, merge=True)
+def git(*args, check=True, timeout=None):
+    return run(['git', '-c', 'safe.directory=' + SRC, '-C', SRC, *args], check=check, capture=True, merge=True,
+               timeout=timeout)
 
 
 CREATED = []   # files this run made; a rollback removes them
@@ -289,22 +297,20 @@ class Learner:
         self.mariadb_file = self.conf_dir + '/mariadb.json'   # the site's MariaDB login (root only)
         self.state_dir = '/var/lib/' + p                      # what the editor writes: logins, settings, history
         self.log_dir = '/var/log/' + p                        # the site's logs, which the editor shows
-        self.logs = {'php': self.log_dir + '/site-php.log', 'nginx': self.log_dir + '/site-nginx.log',
-                     'python': self.log_dir + '/site-python.log', 'packages': self.log_dir + '/packages.log'}
-        self.editor_sock = f'/run/php/{p}-editor.sock'
-        self.site_sock = f'/run/php/{p}-site.sock'
+        self.logs = {'php': self.log_dir + '/site-php.log', 'nginx': self.log_dir + '/site-nginx.log'}
+        self.editor_sock = f'/run/php/{p}-editor.sock'   # the editor's pool, in the system's php-fpm
+        self.php_unit = f'{p}-php.service'               # the site's PHP: its own php-fpm, sandboxed by systemd
+        self.php_conf = self.conf_dir + '/php-fpm.conf'
+        self.site_sock = f'/run/{p}-php/site.sock'
         self.editor_tmp = f'/var/lib/php/{p}-editor-tmp'
         self.site_tmp = f'/var/lib/php/{p}-site-tmp'
         self.ngx_editor = f'{NGX_AVAIL}/{p}-editor'
         self.ngx_site = f'{NGX_AVAIL}/{p}-site'
         self.default_owner = p        # owns the site files when the folder is new; the editor runs as the owner
-        self.site_user = p + '-site'  # the site's PHP and Python run as this user, which can only write in private/
-        self.venv = f'/var/lib/{p}-python'   # the site's own Python environment (packages go here)
-        self.python_unit = f'{p}-python.service'
-        self.python_sock = f'/run/{p}-python/app.sock'
-        self.packages_unit = f'{p}-packages'    # .path watches the package lists, .service installs them
+        self.site_user = p + '-site'  # the site's PHP runs as this user, which can only write in private/
         self.backups = f'{SITE_BACKUP_DIR}/{p}'   # the nightly copies of the site; its editor may read them
         self.a = load_answers(self)
+        self.funnel_before = self.funnel()   # (setup may change that)
 
     def set_up(self):
         return os.path.isfile(P(self.conf_file))
@@ -312,27 +318,38 @@ class Learner:
     def domains(self):
         return [self.a['SITE_DOMAIN'], self.a['EDITOR_DOMAIN']]
 
+    def funnel(self):
+        """Reached through Tailscale Funnel, not a domain and https of its own."""
+        return self.a['ACCESS'] == 'funnel'
+
+    def site_url(self):
+        return 'https://' + self.a['SITE_DOMAIN']
+
+    def editor_url(self):
+        return 'https://' + self.a['EDITOR_DOMAIN'] + (f":{FUNNEL_HTTPS['editor']}" if self.funnel() else '')
+
+    def local(self, which):
+        """Where the checks reach the site or the editor on this server (see fetch())."""
+        host = self.a['SITE_DOMAIN'] if which == 'site' else self.a['EDITOR_DOMAIN']
+        return (host, FUNNEL_PORTS[which]) if self.funnel() else host
+
     def on(self, key):
         return self.a[key] == 'yes'
 
     def runs_code(self):
-        """PHP or Python: code on the site that may need a private folder, packages or a database."""
-        return self.on('PHP') or self.on('PYTHON')
+        """PHP: code on the site, which may need a private folder or a database."""
+        return self.on('PHP')
 
     def private(self):
         return self.on('PRIVATE') and self.runs_code()
-
-    def packages(self):
-        return self.on('PACKAGES') and self.runs_code()
 
     def mariadb(self):
         return self.on('MARIADB') and self.private()
 
 
 def load_answers(L):
-    a = {'SITE_DOMAIN': '', 'EDITOR_DOMAIN': '', 'SITE_ROOT': '', 'OWNER': '', 'PHP': 'yes', 'PHP_EXTRAS': '',
-         'PYTHON': 'no', 'PRIVATE': '', 'PACKAGES': '', 'MARIADB': 'no', 'INDEXABLE': 'no',
-         'EXISTING_SITE': 'no'}   # EXISTING_SITE: from 0.1. '' means not asked yet (it counts as no).
+    a = {'ACCESS': 'domain', 'SITE_DOMAIN': '', 'EDITOR_DOMAIN': '', 'SITE_ROOT': '', 'OWNER': '', 'PHP': 'yes',
+         'PHP_EXTRAS': '', 'PRIVATE': '', 'MARIADB': 'no', 'INDEXABLE': 'no'}   # '': not asked yet (no)
     for line in read(L.conf_file).splitlines():
         m = re.fullmatch(r'\s*([A-Z_]+)="([^"]*)"\s*', line)
         if m and m.group(1) in a:
@@ -425,6 +442,38 @@ def cert_days(domain):
     except (IndexError, ValueError):
         return None
     return int((calendar.timegm(t) - time.time()) // 86400)
+
+
+def tailscale_name():
+    """This computer's name in its tailnet (machine.tailnet.ts.net), or '' without Tailscale."""
+    if not shutil.which('tailscale'):
+        return ''
+    r = run(['tailscale', 'status', '--json'], check=False, capture=True)
+    try:
+        status = json.loads(r.stdout) if r.returncode == 0 else {}
+    except ValueError:
+        return ''
+    if status.get('BackendState') != 'Running':
+        return ''
+    return ((status.get('Self') or {}).get('DNSName') or '').rstrip('.').lower()
+
+
+def funnel(L, on, parts=('site', 'editor')):
+    """Tailscale Funnel passes https://<name>/ to the site and https://<name>:8443/ to the editor,
+    to nginx on 127.0.0.1, and keeps doing that after a restart (--bg). Or stops doing that."""
+    for which in parts:
+        https = f'--https={FUNNEL_HTTPS[which]}'
+        if not on:
+            run(['tailscale', 'funnel', https, 'off'], check=False, capture=True, merge=True)
+            continue
+        # The first time, Tailscale may show a link that turns Funnel on for the tailnet, and wait.
+        r = run(['tailscale', 'funnel', '--bg', https, f'http://127.0.0.1:{FUNNEL_PORTS[which]}'], check=False,
+                timeout=600)
+        if r.returncode != 0:
+            raise Stop(f"Tailscale Funnel didn't start for the {which} (see above; more in "
+                       'https://tailscale.com/kb/1223/funnel)')
+    if on:
+        ok(f'Tailscale Funnel passes {L.site_url()} and {L.editor_url()} to nginx')
 
 
 def strip_comments(text):
@@ -532,19 +581,13 @@ def rollback(saved, phpv):
         ok(f'restored from {saved}')
     if STARTED or our_units():
         run(['systemctl', 'daemon-reload'], check=False)
-        restart_python_units()
+        run(['systemctl', 'try-restart', Learner().php_unit], check=False, capture=True, merge=True)
     if phpv and run(['systemctl', 'reload', f'php{phpv}-fpm'], check=False).returncode != 0:
         run(['systemctl', 'restart', f'php{phpv}-fpm'], check=False)
     if run(['nginx', '-t'], check=False, capture=True, merge=True).returncode == 0:
         run(['systemctl', 'reload', 'nginx'], check=False)
     else:
         warn("nginx still rejects its settings: see 'nginx -t'")
-
-
-def restart_python_units():
-    for unit in our_units():
-        if unit.endswith('-python.service'):
-            run(['systemctl', 'try-restart', unit], check=False, capture=True, merge=True)
 
 
 def reload_nginx():
@@ -618,30 +661,76 @@ server {
 }
 '''
 
+LISTEN_HTTPS = r'''    listen 443 ssl;
+    listen [::]:443 ssl;'''
+
+# Behind Tailscale Funnel: plain http on 127.0.0.1 (Funnel does the https), and only Tailscale can
+# connect here, so its note of who the visitor is (X-Forwarded-For) can be trusted.
+LISTEN_FUNNEL = r'''    listen 127.0.0.1:{{PORT}};
+    set_real_ip_from 127.0.0.1;
+    real_ip_header X-Forwarded-For;'''
+
+FUNNEL_FASTCGI = r'''        fastcgi_param HTTPS on;
+'''
+
+# Behind Funnel the editor is the same name on another port, and browsers send its login cookie to
+# the site too (cookies don't care about ports): the site's PHP gets the cookies without it.
+FUNNEL_SITE_FASTCGI = r'''        fastcgi_param HTTPS on;
+        fastcgi_param HTTP_COOKIE $pagepotter_site_cookie;
+'''
+
+COOKIE_MAP = r'''
+map $http_cookie $pagepotter_site_cookie {
+    "~^(?<pagepotter_a>.*?)(?:^|;\s*)__Host-pp_login=[^;]*(?<pagepotter_b>.*)$" "$pagepotter_a$pagepotter_b";
+    default $http_cookie;
+}
+'''
+
+# The editor's preview: pages it shows get a small script that tells the editor about JavaScript
+# errors and files that don't load (editor/preview.js). Browsers say when a page loads in a frame
+# (Sec-Fetch-Dest); for other visits there's nothing to look for, so nginx changes nothing.
+PREVIEW_MAP = r'''
+map $http_sec_fetch_dest $pagepotter_preview {
+    iframe '<head>';
+    default '';
+}
+'''
+
 TLS_LINES = r'''    ssl_certificate {{LE}}/live/{{DOMAIN}}/fullchain.pem;
     ssl_certificate_key {{LE}}/live/{{DOMAIN}}/privkey.pem;
     include {{SSL}};'''
 
 SITE_SERVER = r'''
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
+{{LISTEN}}
     server_name {{DOMAIN}};
 {{TLS}}
 
     root {{SITE_ROOT}};
     index {{INDEX}};
+    # A 404.html in the site is the page for addresses that don't exist (nginx's own page if there's none).
+    error_page 404 /404.html;
     client_max_body_size 50m;
     # The site's errors go where the editor's Errors list can show them.
     error_log {{LOG}};
 
     # Browsers check for a newer copy every time, so a saved change shows on reload.
     add_header Cache-Control "no-cache" always;
+    # Pages in the editor's preview get a small script after <head> that tells the editor about
+    # JavaScript errors (see $pagepotter_preview at the top). Those pages differ from what other
+    # visits get, so browsers keep the two apart (Vary), and an ETag can't make them mix.
+    sub_filter $pagepotter_preview '<head><script src="/__pagepotter-preview.js" data-editor="{{EDITOR}}"></script>';
+    add_header Vary "Sec-Fetch-Dest" always;
+    etag off;
+    location = /__pagepotter-preview.js {
+        alias {{CODE}}/editor/preview.js;
+        add_header Cache-Control "no-cache" always;
+    }
 {{NOINDEX}}
     location / {
         {{TRY}}
     }
-{{PHP}}{{PYTHON}}{{PRIVATE}}{{PACKAGES}}
+{{PHP}}{{PRIVATE}}
     # No dotfiles (.git, .env, ...), except what Let's Encrypt needs.
     location ~ /\.(?!well-known) {
         deny all;
@@ -657,30 +746,8 @@ SITE_PHP = r'''    location ~ \.php$ {
         try_files $fastcgi_script_name =404;
         include fastcgi_params;
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-        fastcgi_pass unix:{{SOCK}};
+{{FASTCGI}}        fastcgi_pass unix:{{SOCK}};
         fastcgi_read_timeout 60s;
-    }
-'''
-
-SITE_PYTHON = r'''    # Addresses that aren't files go to the Python app (app.py); so do folders without an
-    # index.html or index.php (the last name in "index" above), with their own address.
-    location = /pagepotter-python {
-        internal;
-        proxy_pass http://unix:{{SOCK}}:$request_uri;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 60s;
-    }
-    location @python {
-        proxy_pass http://unix:{{SOCK}};
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 60s;
-    }
-    location ~ (\.pyc?$|/__pycache__/) {
-        deny all;
     }
 '''
 
@@ -690,24 +757,16 @@ SITE_PRIVATE = r'''    # private/ is where the site's code keeps its data (a SQL
     }
 '''
 
-SITE_PACKAGES = r'''    # Installed packages and their lists aren't for visitors.
-    location ^~ /vendor/ {
-        deny all;
-    }
-    location ~ ^/(composer\.(json|lock)|requirements\.txt)$ {
-        deny all;
-    }
-'''
-
 EDITOR_SERVER = r'''
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
+{{LISTEN}}
     server_name {{DOMAIN}};
 {{TLS}}
 
     client_max_body_size 55m;
-    gzip_types text/css text/javascript application/javascript application/json;
+    gzip on;
+    gzip_comp_level 6;
+    gzip_types text/css text/javascript application/javascript application/json font/ttf;
     gzip_vary on;
 
     # The editor never shows up in search results. (The last line tells pagepotter's checks
@@ -720,6 +779,13 @@ server {
     # The code editor libraries: versioned folders, so browsers keep them for a year.
     location ^~ /assets/ {
         alias {{CODE}}/editor/assets/;
+        types {
+            text/javascript js;
+            text/css css;
+            font/ttf ttf;
+            text/plain txt;
+        }
+        default_type text/plain;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Robots-Tag "noindex, nofollow" always;
         access_log off;
@@ -730,7 +796,7 @@ server {
         add_header X-Robots-Tag "noindex, nofollow" always;
         include fastcgi_params;
         fastcgi_param SCRIPT_FILENAME {{CODE}}/editor/index.php;
-        fastcgi_pass unix:{{SOCK}};
+{{FASTCGI}}        fastcgi_pass unix:{{SOCK}};
         fastcgi_read_timeout 120s;
     }
 }
@@ -751,7 +817,6 @@ pm.max_children = 2
 pm.process_idle_timeout = 30s
 pm.max_requests = 200
 request_terminate_timeout = 120s
-env[PAGEPOTTER_CONFIG] = {{CONF_DIR}}
 php_admin_value[open_basedir] = {{BASEDIR}}
 php_admin_value[upload_tmp_dir] = {{TMP}}
 php_admin_value[sys_temp_dir] = {{TMP}}
@@ -764,9 +829,16 @@ php_admin_flag[display_errors] = off
 php_admin_flag[log_errors] = on
 '''
 
-SITE_POOL = '''; PHP for https://{{DOMAIN}} (written by pagepotter; changes here get lost). It runs as
-; {{USER}}, which can read the site but only write in its private/ folder, and only inside {{SITE_ROOT}}.
-[{{NAME}}]
+SITE_FPM = '''; PHP for https://{{DOMAIN}}, in its own php-fpm ({{UNIT}}; written by pagepotter,
+; changes here get lost). It runs as {{USER}}, which can read the site but only write in its private/
+; folder, and only inside {{SITE_ROOT}}; systemd holds the whole service to that, too.
+[global]
+pid = /run/pagepotter-php/php-fpm.pid
+error_log = syslog
+syslog.ident = pagepotter-php
+daemonize = no
+
+[site]
 user = {{USER}}
 group = {{USER}}
 listen = {{SOCK}}
@@ -792,6 +864,53 @@ php_flag[display_errors] = on
 php_value[error_reporting] = 32767
 php_admin_flag[log_errors] = on
 php_admin_value[error_log] = {{LOG}}
+{{MAIL_LOG}}'''
+
+# The site's PHP, sandboxed: the system read-only except private/, its temp folder, the PHP sessions
+# and its log; the master only keeps what it needs to start workers as the site's user.
+SITE_PHP_UNIT = '''# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.
+[Unit]
+Description=pagepotter: PHP for https://{{DOMAIN}}
+After=network.target
+
+[Service]
+Type=notify
+ExecStart=/usr/sbin/php-fpm{{V}} --nodaemonize --fpm-config {{CONF}}
+ExecReload=/bin/kill -USR2 $MAINPID
+Restart=on-failure
+RuntimeDirectory=pagepotter-php
+RuntimeDirectoryMode=0755
+MemoryMax=320M
+CPUQuota=80%
+TasksMax=32
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome={{PROTECT_HOME}}
+ReadWritePaths=-{{SITE_ROOT}}/private {{TMP}} -/var/lib/php/sessions -{{LOG}}
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+'''
+
+# Without a mail server, mail() fails without a word; logged, its calls show under Errors with a hint.
+MAIL_LOG = '''; this server sends no email: mail() calls are logged, and the editor's Errors list explains
+php_admin_value[mail.log] = {{LOG}}
 '''
 
 LOGROTATE_CONF = HEADER + '''# The sites' logs, which the editors show: a month of them.
@@ -806,117 +925,23 @@ LOGROTATE_CONF = HEADER + '''# The sites' logs, which the editors show: a month 
 }
 '''
 
-# The Python app runs as the site's user, with only private/ and its log writable.
-PYTHON_UNIT = '''# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.
-[Unit]
-Description=pagepotter: the Python app (app.py) of https://{{DOMAIN}}
-After=network.target
-StartLimitIntervalSec=0
-
-[Service]
-User={{USER}}
-Group={{USER}}
-WorkingDirectory={{SITE_ROOT}}
-ExecStart={{VENV}}/bin/python -I {{CODE}}/services/python-app.py {{SOCK}} {{LOG}} {{VENV}}/restart
-RuntimeDirectory={{RUNDIR}}
-RuntimeDirectoryMode=0755
-Restart=always
-RestartSec=2
-MemoryMax=256M
-CPUQuota=50%
-TasksMax=64
-NoNewPrivileges=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectSystem=strict
-ProtectHome={{PROTECT_HOME}}
-ReadWritePaths=-{{SITE_ROOT}}/private -{{LOG}}
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectClock=yes
-ProtectHostname=yes
-RestrictSUIDSGID=yes
-RestrictNamespaces=yes
-RestrictRealtime=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-CapabilityBoundingSet=
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-UMask=0027
-LockPersonality=yes
-
-[Install]
-WantedBy=multi-user.target
-'''
-
-# Packages are installed as the owner of the site's files, who may write the site folder and
-# the site's Python environment, nothing else.
-PACKAGES_SERVICE = '''# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.
-[Unit]
-Description=pagepotter: install the packages of https://{{DOMAIN}}
-
-[Service]
-Type=oneshot
-User={{OWNER}}
-Group={{GROUP}}
-WorkingDirectory={{SITE_ROOT}}
-Environment=HOME={{STATE}} COMPOSER_HOME={{STATE}}/composer PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/python3 -I {{CODE}}/services/install-packages.py {{SITE_ROOT}} {{LOG}} {{VENV}} {{STATE}}/packages.json
-TimeoutStartSec=15min
-MemoryMax=512M
-CPUQuota=80%
-TasksMax=128
-NoNewPrivileges=yes
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectSystem=strict
-ProtectHome={{PROTECT_HOME}}
-ReadWritePaths={{SITE_ROOT}} {{STATE}} -{{VENV}} -{{LOG}}
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectClock=yes
-ProtectHostname=yes
-RestrictSUIDSGID=yes
-RestrictNamespaces=yes
-RestrictRealtime=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-CapabilityBoundingSet=
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-UMask=0022
-'''
-
-PACKAGES_PATH = '''# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.
-[Unit]
-Description=pagepotter: watch the package lists of https://{{DOMAIN}}
-
-[Path]
-{{WATCH}}Unit={{UNIT}}.service
-
-[Install]
-WantedBy=multi-user.target
-'''
-
-# A copy of every site's files each night. It runs as root (only root can read private/ of every
-# site), but may only write in the backup folder. The copies are readable by the site's editor
-# (its group, from the folder), which can put files back from them.
+# The nightly job: a copy of the site's files, then a check of the server (disk, certificates, a
+# newer pagepotter) that the editor shows. It runs as root (only root can read all of private/),
+# but may only read files and write in the backup folder; the network is for asking GitHub which
+# version is the newest. The copies and the check are readable by the editor (its group, from the
+# folder), which can put files back from them.
 BACKUP_SERVICE = '''# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.
 [Unit]
-Description=pagepotter: copy the sites' files to {{DIR}}
+Description=pagepotter: copy the site's files to {{DIR}}, and check the server
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I {{CODE}}/pagepotter backup-sites
+ExecStart=/usr/bin/python3 -I {{CODE}}/pagepotter nightly
 Nice=19
 IOSchedulingClass=idle
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
-PrivateNetwork=yes
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths={{DIR}}
@@ -929,7 +954,7 @@ ProtectHostname=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
@@ -939,7 +964,7 @@ LockPersonality=yes
 
 BACKUP_TIMER = '''# Written by pagepotter; "sudo pagepotter setup" writes it again, so changes here get lost.
 [Unit]
-Description=pagepotter: copy the sites' files every night
+Description=pagepotter: copy the site's files and check the server every night
 
 [Timer]
 OnCalendar=*-*-* 03:30:00
@@ -958,7 +983,8 @@ FIRST_PAGE = '''<!doctype html>
 </head>
 <body>
 <h1>Hello!</h1>
-<p>Change this page at https://{{EDITOR}}</p>
+<p>Change this page at {{EDITOR}}</p>
+<p>New to this? MDN's <a href="https://developer.mozilla.org/en-US/docs/Learn_web_development/Getting_started/Your_first_website">Your first website</a> starts from the very beginning.</p>
 </body>
 </html>
 '''
@@ -971,7 +997,6 @@ user:      {{USER}}
 password:  {{PASSWORD}}
 
 In PHP:     $db = new mysqli('localhost', '{{USER}}', '{{PASSWORD}}', '{{DB}}');
-In Python:  pymysql.connect(host='localhost', user='{{USER}}', password='{{PASSWORD}}', database='{{DB}}')
 
 This file is in private/, so visitors can't open it.
 '''
@@ -995,23 +1020,27 @@ def tls_lines(domain):
 
 
 def site_config(L):
-    a, php, py = L.a, L.on('PHP'), L.on('PYTHON')
-    return HEADER + fill(HTTP_SERVER, DOMAIN=a['SITE_DOMAIN'], ACME=ACME_ROOT) + fill(
-        SITE_SERVER, DOMAIN=a['SITE_DOMAIN'], TLS=tls_lines(a['SITE_DOMAIN']), SITE_ROOT=a['SITE_ROOT'],
-        INDEX=('index.php ' if php else '') + 'index.html index.htm' + (' /pagepotter-python' if py else ''),
+    a, php, funnel = L.a, L.on('PHP'), L.funnel()
+    head = HEADER + PREVIEW_MAP
+    head += COOKIE_MAP if funnel else fill(HTTP_SERVER, DOMAIN=a['SITE_DOMAIN'], ACME=ACME_ROOT)
+    return head + fill(
+        SITE_SERVER, DOMAIN=a['SITE_DOMAIN'], SITE_ROOT=a['SITE_ROOT'], CODE=CODE_DIR, EDITOR=L.editor_url(),
+        LISTEN=fill(LISTEN_FUNNEL, PORT=FUNNEL_PORTS['site']) if funnel else LISTEN_HTTPS,
+        TLS='' if funnel else tls_lines(a['SITE_DOMAIN']),
+        INDEX=('index.php ' if php else '') + 'index.html index.htm',
         LOG=L.logs['nginx'], NOINDEX='' if a['INDEXABLE'] == 'yes' else NOINDEX,
-        TRY='try_files $uri $uri/ @python;' if py else 'try_files $uri $uri/ =404;',
-        PHP=fill(SITE_PHP, SOCK=L.site_sock) if php else '',
-        PYTHON=fill(SITE_PYTHON, SOCK=L.python_sock) if py else '',
-        PRIVATE=SITE_PRIVATE if L.on('PRIVATE') else '',
-        PACKAGES=SITE_PACKAGES if L.packages() else '')
+        TRY='try_files $uri $uri/ =404;',
+        PHP=fill(SITE_PHP, SOCK=L.site_sock, FASTCGI=FUNNEL_SITE_FASTCGI if funnel else '') if php else '',
+        PRIVATE=SITE_PRIVATE if L.on('PRIVATE') else '')
 
 
 def editor_config(L, mark):
-    a = L.a
-    return HEADER + fill(HTTP_SERVER, DOMAIN=a['EDITOR_DOMAIN'], ACME=ACME_ROOT) + fill(
-        EDITOR_SERVER, DOMAIN=a['EDITOR_DOMAIN'], TLS=tls_lines(a['EDITOR_DOMAIN']), MARK=mark,
-        CODE=CODE_DIR, SOCK=L.editor_sock)
+    a, funnel = L.a, L.funnel()
+    head = HEADER if funnel else HEADER + fill(HTTP_SERVER, DOMAIN=a['EDITOR_DOMAIN'], ACME=ACME_ROOT)
+    return head + fill(
+        EDITOR_SERVER, DOMAIN=a['EDITOR_DOMAIN'], MARK=mark, CODE=CODE_DIR, SOCK=L.editor_sock,
+        LISTEN=fill(LISTEN_FUNNEL, PORT=FUNNEL_PORTS['editor']) if funnel else LISTEN_HTTPS,
+        TLS='' if funnel else tls_lines(a['EDITOR_DOMAIN']), FASTCGI=FUNNEL_FASTCGI if funnel else '')
 
 
 # --- setting things up ----------------------------------------------------------------------
@@ -1019,19 +1048,17 @@ def apt_install(names):
     say('installing: ' + ' '.join(names))
     env_cmd = ['env', 'DEBIAN_FRONTEND=noninteractive']
     run(env_cmd + ['apt-get', 'update', '-qq'])
-    # Without the "recommended" extras: Flask alone is 6 MB instead of 39 (Babel's translations, cryptography, ...).
+    # Without the "recommended" extras, which a beginner's site doesn't need.
     run(env_cmd + ['apt-get', 'install', '-y', '-qq', '--no-install-recommends', *names])
 
 
 def packages(L):
     step('Packages')
-    need = [c for c in ('nginx', 'certbot', 'openssl') if not shutil.which(c)]
+    need = [c for c in ('nginx', 'openssl') + (() if L.funnel() else ('certbot',)) if not shutil.which(c)]
     if not shutil.which('php'):
         need.append('php-cli')
     if not php_version():
         need.append('php-fpm')
-    if L.on('PYTHON'):
-        need += [p for p in ('python3-flask', 'python3-venv') if not apt_installed(p)]
     if L.private() and not shutil.which('setfacl'):
         need.append('acl')
     if L.mariadb() and not apt_installed('mariadb-server'):
@@ -1043,18 +1070,14 @@ def packages(L):
         raise Stop("php-fpm is installed but its folder under /etc/php wasn't found")
     run(['systemctl', 'enable', '--now', 'nginx', f'php{v}-fpm'], capture=True, merge=True)
     nginx_v = run(['nginx', '-v'], check=False, capture=True, merge=True).stdout.strip().split('/')[-1]
-    certbot_v = (out(['certbot', '--version']).split() or ['?'])[-1]
-    ok(f'nginx {nginx_v}, PHP {v}, certbot {certbot_v}')
+    certbot_v = (out(['certbot', '--version']).split() or ['?'])[-1] if shutil.which('certbot') else ''
+    ok(f'nginx {nginx_v}, PHP {v}' + (f', certbot {certbot_v}' if certbot_v else ''))
     # Extras for every PHP on the server, so a failure here only warns.
     extras = []
     if L.on('PHP') and L.on('PHP_EXTRAS'):
         extras += [f'php{v}-{e}' for e in PHP_EXTRAS]
-    if L.on('PHP') and L.packages():
-        extras += ['composer', 'unzip']   # composer unpacks the packages it downloads with unzip
     if L.mariadb() and L.on('PHP'):
         extras.append(f'php{v}-mysql')
-    if L.mariadb() and L.on('PYTHON'):
-        extras.append('python3-pymysql')
     missing = [p for p in extras if not apt_installed(p)]
     if missing:
         try:
@@ -1063,8 +1086,6 @@ def packages(L):
             warn(f'{e}\n     The site works without them; try again later with: sudo pagepotter apply')
     if L.on('PHP') and L.on('PHP_EXTRAS'):
         ok('PHP extensions: ' + ' '.join(PHP_EXTRAS))
-    if L.on('PYTHON'):
-        ok('Python with Flask: ' + (out(['python3', '--version']) or 'python3'))
     if L.mariadb():
         run(['systemctl', 'enable', '--now', 'mariadb'], capture=True, merge=True)
         ok('MariaDB is running')
@@ -1089,7 +1110,7 @@ def users_and_folders(L, chown_ok):
     owner_group = f'{owner}:{group}'
     if new_folder:
         mkdir(root, 0o755, owner_group)
-        write(root + '/index.html', fill(FIRST_PAGE, EDITOR=a['EDITOR_DOMAIN']), owner=owner_group)
+        write(root + '/index.html', fill(FIRST_PAGE, EDITOR=L.editor_url()), owner=owner_group)
         ok(f'made {root} with a first index.html')
     elif handed_over:
         chown(root, owner_group, recursive=True)
@@ -1105,15 +1126,11 @@ def users_and_folders(L, chown_ok):
         mkdir(L.site_tmp, 0o700, f'{L.site_user}:{L.site_user}')
     mkdir(ACME_ROOT)
     mkdir(L.conf_dir)
-    # The site's logs: written by its PHP, Python, nginx and package installs, read by the editor's group.
+    # The site's logs: written by its PHP and nginx, read by the editor's group.
     mkdir(L.log_dir)
     log_file(L.logs['nginx'], f'root:{group}')
     if L.on('PHP'):
         log_file(L.logs['php'], f'{L.site_user}:{group}')
-    if L.on('PYTHON'):
-        log_file(L.logs['python'], f'{L.site_user}:{group}')
-    if L.packages():
-        log_file(L.logs['packages'], owner_group)
     if L.private():
         private_folder(L, owner, group)
     a['OWNER'] = owner
@@ -1150,7 +1167,7 @@ def private_folder(L, owner, group):
 def code_ready():
     step('Editor')
     # The editor is served straight from this folder; nginx and the editor's user only read it.
-    run(['chmod', '-R', 'a+rX', SRC + '/editor', SRC + '/services'])
+    run(['chmod', '-R', 'a+rX', SRC + '/editor'])
     os.chmod(SRC + '/pagepotter', 0o755)
     link(CODE_DIR + '/pagepotter', CMD_LINK)
     ok(f'editor {version()} served from {CODE_DIR}/editor; the pagepotter command is ready')
@@ -1189,21 +1206,19 @@ def write_login(L, user, password, group):
 
 
 def has_login(L):
-    return os.path.isfile(P(L.login_file)) or os.path.isfile(P(OLD_LOGIN))
+    return os.path.isfile(P(L.login_file))
 
 
 def keep_login(L, group):
     if os.path.isfile(P(L.login_file)):
         os.chmod(P(L.login_file), 0o640)
         chown(L.login_file, 'root:' + group)
-    elif os.path.isfile(P(OLD_LOGIN)):
-        write(L.login_file, read(OLD_LOGIN), mode=0o640, owner='root:' + group)
-        ok(f'editor login moved to {L.login_file}')
     else:
         raise Stop(f'there is no editor login for {L.a["EDITOR_DOMAIN"]} yet. Run: sudo pagepotter password')
 
 
 def php_pools(L, v, group):
+    """The editor's pool in the system's php-fpm (the site's PHP has a php-fpm of its own)."""
     step('PHP')
     pool_dir = f'/etc/php/{v}/fpm/pool.d'
     other_versions = set()
@@ -1214,60 +1229,35 @@ def php_pools(L, v, group):
                 if d != pool_dir:
                     other_versions.add(d.split('/')[3])
     a = L.a
-    logs = [L.logs[k] for k in ('php', 'nginx', 'python', 'packages')]
     basedir = ':'.join([a['SITE_ROOT'], CODE_DIR + '/editor', L.editor_conf, L.login_file, L.state_dir,
-                        L.editor_tmp, L.backups, *logs])
+                        L.editor_tmp, L.backups, *L.logs.values()])
     write(f'{pool_dir}/{L.prefix}-editor.conf', fill(
         EDITOR_POOL, NAME=L.prefix + '-editor', DOMAIN=a['EDITOR_DOMAIN'], OWNER=a['OWNER'], GROUP=group,
-        SOCK=L.editor_sock, CONF_DIR=L.conf_dir, BASEDIR=basedir, TMP=L.editor_tmp, DISABLED=DISABLED_FUNCS))
-    if L.on('PHP'):
-        write(f'{pool_dir}/{L.prefix}-site.conf', fill(
-            SITE_POOL, NAME=L.prefix + '-site', DOMAIN=a['SITE_DOMAIN'], USER=L.site_user, SOCK=L.site_sock,
-            SITE_ROOT=a['SITE_ROOT'], TMP=L.site_tmp, DISABLED=DISABLED_FUNCS, LOG=L.logs['php']))
+        SOCK=L.editor_sock, BASEDIR=basedir, TMP=L.editor_tmp, DISABLED=DISABLED_FUNCS))
     reload_fpm(v)
     for other in sorted(other_versions):   # pagepotter's pools used to be there (PHP was upgraded)
         run(['systemctl', 'reload', f'php{other}-fpm'], check=False)
     if not wait_socket(L.editor_sock):
         raise Stop(f"php-fpm didn't open {L.editor_sock}")
-    if L.on('PHP') and not wait_socket(L.site_sock):
-        raise Stop(f"php-fpm didn't open {L.site_sock}")
-    ok("php-fpm pools running (they start PHP only when it's used)")
+    ok("the editor's PHP is ready (it starts only when it's used)")
 
 
-def python_venv(L, owner_group, with_pip):
-    """The site's own Python environment, on top of the system's (which has Flask)."""
-    py = P(L.venv + '/bin/python')
-    want = out(['python3', '-c', 'import sys; print(sys.version_info[:2])'])
-    have = out([py, '-c', 'import sys; print(sys.version_info[:2])']) if os.path.exists(py) else ''
-    if have != want or (with_pip and not os.path.exists(P(L.venv + '/bin/pip'))):
-        if os.path.exists(P(L.venv)):
-            remove(L.venv)
-        else:
-            CREATED.append(L.venv)
-        run(['python3', '-m', 'venv', '--system-site-packages'] + ([] if with_pip else ['--without-pip']) + [P(L.venv)],
-            capture=True, merge=True)
-        ok(f"made the site's Python environment in {L.venv}")
-    chown(L.venv, owner_group, recursive=True)
-
-
-def services(L, group):
-    """The site's Python app and package watcher, and the nightly backup, as systemd units."""
-    step('Python, packages and backups')
+def services(L, group, v):
+    """The site's PHP and the nightly job, as systemd units."""
+    step("The site's PHP and the nightly job")
     wanted = {}
     a = L.a
-    owner_group = f'{a["OWNER"]}:{group}'
-    common = dict(DOMAIN=a['SITE_DOMAIN'], SITE_ROOT=a['SITE_ROOT'], CODE=CODE_DIR, VENV=L.venv,
-                  PROTECT_HOME='read-only' if in_home(a['SITE_ROOT']) else 'yes')
-    if L.on('PYTHON'):
-        python_venv(L, owner_group, L.packages())
-        wanted[L.python_unit] = fill(PYTHON_UNIT, USER=L.site_user, SOCK=L.python_sock, LOG=L.logs['python'],
-                                     RUNDIR=os.path.basename(os.path.dirname(L.python_sock)), **common)
-    if L.packages():
-        watch = ''.join(f'PathChanged={a["SITE_ROOT"]}/{f}\n' for f, on in
-                        (('composer.json', L.on('PHP')), ('requirements.txt', L.on('PYTHON'))) if on)
-        wanted[L.packages_unit + '.service'] = fill(
-            PACKAGES_SERVICE, OWNER=a['OWNER'], GROUP=group, STATE=L.state_dir, LOG=L.logs['packages'], **common)
-        wanted[L.packages_unit + '.path'] = fill(PACKAGES_PATH, WATCH=watch, UNIT=L.packages_unit, **common)
+    if L.on('PHP'):
+        protect_home = 'read-only' if in_home(a['SITE_ROOT']) else 'yes'
+        mail_log = '' if os.path.exists(P('/usr/sbin/sendmail')) else fill(MAIL_LOG, LOG=L.logs['php'])
+        write(L.php_conf, fill(SITE_FPM, DOMAIN=a['SITE_DOMAIN'], UNIT=L.php_unit, USER=L.site_user, SOCK=L.site_sock,
+                               SITE_ROOT=a['SITE_ROOT'], TMP=L.site_tmp, DISABLED=DISABLED_FUNCS, LOG=L.logs['php'],
+                               MAIL_LOG=mail_log))
+        r = run([f'php-fpm{v}', '-t', '--fpm-config', P(L.php_conf)], check=False, capture=True, merge=True)
+        if r.returncode != 0:
+            raise Stop("php-fpm rejects the site's PHP settings:\n" + r.stdout.strip())
+        wanted[L.php_unit] = fill(SITE_PHP_UNIT, DOMAIN=a['SITE_DOMAIN'], V=v, CONF=L.php_conf, SITE_ROOT=a['SITE_ROOT'],
+                                  TMP=L.site_tmp, LOG=L.logs['php'], PROTECT_HOME=protect_home)
     wanted[BACKUP_UNIT + '.service'] = fill(BACKUP_SERVICE, DIR=SITE_BACKUP_DIR, CODE=CODE_DIR)
     wanted[BACKUP_UNIT + '.timer'] = BACKUP_TIMER
     gone = [u for u in our_units() if u not in wanted]
@@ -1281,17 +1271,13 @@ def services(L, group):
     mkdir(SITE_BACKUP_DIR, 0o711)
     mkdir(L.backups, 0o2750, f'root:{group}')
     run(['systemctl', 'daemon-reload'])
+    if L.on('PHP'):
+        enable(L.php_unit, restart=True)
+        if not wait_socket(L.site_sock):
+            raise Stop(f"the site's PHP didn't start (see: journalctl -u {L.php_unit})")
+        ok(f"the site's PHP runs in its own service ({L.php_unit}), as {L.site_user}")
     enable(BACKUP_UNIT + '.timer')
     ok(f"every night, the site's files are copied to {L.backups}/ (the last {KEEP_SITE_BACKUPS} days)")
-    if L.on('PYTHON'):
-        enable(L.python_unit, restart=True)
-        ok(f'the Python app runs as {L.site_user}')
-    if L.packages():
-        enable(L.packages_unit + '.path')
-        # Install what the lists say now (later, whenever they change); this doesn't wait for it.
-        run(['systemctl', 'start', '--no-block', L.packages_unit + '.service'], check=False, capture=True, merge=True)
-        lists = ' or '.join(f for f, on in (('composer.json', L.on('PHP')), ('requirements.txt', L.on('PYTHON'))) if on)
-        ok(f'packages are installed when {lists} changes')
 
 
 def mariadb(L, group):
@@ -1334,7 +1320,24 @@ def take_over(paths, domains):
 
 
 def nginx_and_certificates(L, takeover, le_register):
-    step('nginx and certificates')
+    step('nginx and Tailscale Funnel' if L.funnel() else 'nginx and certificates')
+    if not L.funnel():
+        certificates(L, takeover, le_register)
+    mark = 'config ' + secrets.token_hex(4)
+    write(L.ngx_editor, editor_config(L, mark))
+    link(L.ngx_editor, f'{NGX_ENABLED}/{L.prefix}-editor')
+    write(L.ngx_site, site_config(L))
+    link(L.ngx_site, f'{NGX_ENABLED}/{L.prefix}-site')
+    reload_nginx()
+    ok('nginx serves the editor and the site')
+    if L.funnel():
+        funnel(L, True)
+    elif L.funnel_before:   # it has a domain of its own now
+        funnel(L, False)
+    return mark
+
+
+def certificates(L, takeover, le_register):
     write(NGX_SSL, TLS_SNIPPET)
     if takeover:
         take_over(takeover, L.domains())
@@ -1358,20 +1361,14 @@ def nginx_and_certificates(L, takeover, le_register):
                 raise Stop(f"certbot couldn't get a certificate for {d} (is its DNS right, and port 80 open?)")
             ok(f'certificate for {d}')
     write(RENEW_HOOK, '#!/bin/sh\n# pagepotter: load renewed certificates\nsystemctl reload nginx\n', mode=0o755)
-    mark = 'config ' + secrets.token_hex(4)
-    write(L.ngx_editor, editor_config(L, mark))
-    link(L.ngx_editor, f'{NGX_ENABLED}/{L.prefix}-editor')
-    write(L.ngx_site, site_config(L))
-    link(L.ngx_site, f'{NGX_ENABLED}/{L.prefix}-site')
-    reload_nginx()
-    ok('nginx serves the editor and the site')
-    return mark
 
 
 def fix_renewal(L):
     """Certificates pagepotter didn't make (from a site it took over) are renewed the way
     certbot first got them, which may not work any more. Get them again through pagepotter's
     folder once, so certbot remembers that way."""
+    if L.funnel():   # Tailscale looks after its certificates
+        return
     for d in L.domains():
         conf = read(f'{LE_DIR}/renewal/{d}.conf')
         if not conf:
@@ -1390,20 +1387,11 @@ def fix_renewal(L):
                  f'("sudo pagepotter status" shows how long it has)')
 
 
-def cleanup_old_layout():
-    """Files pagepotter 0.1 used that the new layout replaces."""
-    for path in (OLD_CONFIG, OLD_LOGIN, OLD_UPDATE_CMD):
-        if os.path.lexists(P(path)):
-            remove(path)
-
-
 def editor_settings(L):
     a = L.a
-    logs = {k: L.logs[k] for k, on in (('php', L.on('PHP')), ('nginx', True), ('python', L.on('PYTHON')),
-                                        ('packages', L.packages())) if on}
-    return {'site_root': a['SITE_ROOT'], 'site_url': 'https://' + a['SITE_DOMAIN'], 'version': version(),
-            'state': L.state_dir, 'logs': logs, 'private': L.private(), 'python': L.on('PYTHON'),
-            'packages': L.packages(), 'backups': L.backups}
+    logs = {k: L.logs[k] for k, on in (('php', L.on('PHP')), ('nginx', True)) if on}
+    return {'site_root': a['SITE_ROOT'], 'site_url': L.site_url(), 'editor_url': L.editor_url(), 'version': version(),
+            'state': L.state_dir, 'logs': logs, 'private': L.private(), 'backups': L.backups}
 
 
 def apply(L, takeover=(), login=None, le_register=None, chown_ok=False):
@@ -1423,7 +1411,7 @@ def apply(L, takeover=(), login=None, le_register=None, chown_ok=False):
             keep_login(L, group)
         write(LOGROTATE, LOGROTATE_CONF)
         php_pools(L, phpv, group)
-        services(L, group)
+        services(L, group, phpv)
         mark = nginx_and_certificates(L, takeover, le_register)
         if L.mariadb():
             step('MariaDB')
@@ -1436,7 +1424,6 @@ def apply(L, takeover=(), login=None, le_register=None, chown_ok=False):
     except BaseException:
         rollback(saved, phpv)
         raise
-    cleanup_old_layout()
     fix_renewal(L)
     failed = checks(L, login=login, mark=mark)
     print()
@@ -1445,8 +1432,8 @@ def apply(L, takeover=(), login=None, le_register=None, chown_ok=False):
         say(f'The settings from before this run are in {saved}.')
     else:
         print(f'{G}{B}Done.{N}')
-    say(f'Website:  https://{L.a["SITE_DOMAIN"]}')
-    say(f'Editor:   https://{L.a["EDITOR_DOMAIN"]}')
+    say(f'Website:  {L.site_url()}')
+    say(f'Editor:   {L.editor_url()}')
     say('Later:    sudo pagepotter status | update | password | setup | uninstall')
     return failed
 
@@ -1466,9 +1453,20 @@ class LocalHTTPS(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
-def fetch(name, path, method='GET', body=None, headers=None):
-    """(status, headers, text), or (0, None, the error)."""
-    conn = LocalHTTPS(name)
+class LocalHTTP(http.client.HTTPConnection):
+    """http://NAME/ on a port of 127.0.0.1, where nginx listens behind Tailscale Funnel."""
+
+    def __init__(self, name, port):
+        super().__init__(name, port, timeout=15)
+
+    def connect(self):
+        self.sock = socket.create_connection(('127.0.0.1', self.port), self.timeout)
+
+
+def fetch(where, path, method='GET', body=None, headers=None):
+    """(status, headers, text), or (0, None, the error). where: a name (https on this server),
+    or (name, port) for plain http (see Learner.local)."""
+    conn = LocalHTTP(*where) if isinstance(where, tuple) else LocalHTTPS(where)
     try:
         conn.request(method, path, body=body, headers=headers or {})
         r = conn.getresponse()
@@ -1486,8 +1484,8 @@ def nginx_mark(L):
 
 def checks(L, login=None, mark=None):
     a = L.a
-    editor, site = a['EDITOR_DOMAIN'], a['SITE_DOMAIN']
-    step(f'Checking {site}')
+    editor, site = L.local('editor'), L.local('site')
+    step(f'Checking {a["SITE_DOMAIN"]}')
     failed = []
 
     def bad(text):
@@ -1518,7 +1516,7 @@ def checks(L, login=None, mark=None):
         ok('the login page shows')
     else:
         bad(f"the login page didn't show: {body[:200]}")
-    status, _, _ = fetch(editor, '/assets/monaco-0.58.0-2/monaco.js')
+    status, _, _ = fetch(editor, '/assets/monaco-0.58.0-3/monaco.js')
     if status == 200:
         ok("the editor's libraries are served")
     else:
@@ -1589,17 +1587,6 @@ def checks(L, login=None, mark=None):
             ok('visitors can\'t open private/')
         else:
             bad(f'private/ answered {status} to a visitor, expected 403')
-    if L.on('PYTHON'):
-        deadline = time.time() + 15   # the app may still be starting
-        while True:
-            status, _, body = fetch(site, '/pagepotter-check-python')
-            if body.startswith('pagepotter python ok') or time.time() > deadline:
-                break
-            time.sleep(0.5)
-        if body.startswith(f'pagepotter python ok user={L.site_user}'):
-            ok(f'the Python app answers, running as {L.site_user}')
-        else:
-            bad(f"the Python app didn't answer ({status}): {body[:200]} (see: journalctl -u {L.python_unit})")
     if L.mariadb():
         try:
             creds = json.loads(read(L.mariadb_file))
@@ -1612,7 +1599,9 @@ def checks(L, login=None, mark=None):
             ok("the site's MariaDB database answers")
         else:
             bad(f"couldn't log in to the site's MariaDB database (see {L.mariadb_file})")
-    for d in (editor, site):
+    if L.funnel():
+        through_funnel(L, mark, bad)
+    for d in [] if L.funnel() else L.domains():
         days = cert_days(d)
         if days is None:
             bad(f"couldn't read the certificate for {d}")
@@ -1621,6 +1610,25 @@ def checks(L, login=None, mark=None):
         else:
             ok(f'the certificate for {d} is good for {days} more days')
     return len(failed)
+
+
+def through_funnel(L, mark, bad):
+    """The editor and the site the way visitors reach them: through Tailscale, with its certificate."""
+    if ROOT:   # (tests)
+        return
+    for which, url in (('editor', L.editor_url() + '/robots.txt'), ('site', L.site_url() + '/')):
+        try:   # the first visit can wait while Tailscale gets its certificate
+            with urllib.request.urlopen(url, timeout=60) as r:
+                good = which == 'site' or not mark or mark in r.read().decode('utf-8', 'replace')
+        except urllib.error.HTTPError as e:
+            good = which == 'site' and e.code < 500
+        except (OSError, ValueError) as e:
+            bad(f"{url} didn't answer through Tailscale: {e} (see: tailscale funnel status)")
+            continue
+        if good:
+            ok(f'Tailscale passes {url.rsplit("/", 1)[0]} on to the {which}')
+        else:
+            bad(f'{url} answered with something else than pagepotter (see: tailscale funnel status)')
 
 
 # --- questions ------------------------------------------------------------------------------
@@ -1666,6 +1674,8 @@ def public_ip():
 
 
 def dns_check(L):
+    if L.funnel():   # Tailscale's names point the right way by themselves
+        return
     mine = set(out(['hostname', '-I']).split())
     public = None
     wrong = False
@@ -1697,13 +1707,23 @@ def questions(L):
     say('Press Enter to keep the value in [brackets].')
     a = L.a
     before = a['SITE_DOMAIN']
+    ts = tailscale_name()
+    if ts:
+        say(f'In Tailscale this computer is {ts}: answer with that name to let Tailscale Funnel')
+        say('bring visitors here (for a computer without a public address or a domain).')
     while True:
         d = ask('Domain for the website (example.com, or a free one like myname.duckdns.org)', a['SITE_DOMAIN']).lower()
-        if valid_domain(d):
+        if not valid_domain(d):
+            warn("that doesn't look like a domain name")
+        elif d.endswith('.ts.net') and d != ts:
+            warn(f"in Tailscale this computer is {ts}" if ts else "Tailscale isn't running here (sudo tailscale up)")
+        else:
             a['SITE_DOMAIN'] = d
             break
-        warn("that doesn't look like a domain name")
-    if not a['EDITOR_DOMAIN'] or a['EDITOR_DOMAIN'] == 'edit.' + before:   # one that was chosen by hand stays
+    a['ACCESS'] = 'funnel' if d.endswith('.ts.net') else 'domain'
+    if L.funnel():   # one name; the editor is on port 8443
+        a['EDITOR_DOMAIN'] = d
+    elif not a['EDITOR_DOMAIN'] or a['EDITOR_DOMAIN'] in ('edit.' + before, before):   # one chosen by hand stays
         a['EDITOR_DOMAIN'] = 'edit.' + a['SITE_DOMAIN']
     if defaults(L):
         print()
@@ -1718,7 +1738,7 @@ def questions(L):
 
 def defaults(L):
     """Fill in what setup doesn't ask unless asked to: the site folder, PHP with the common
-    extensions, a private/ folder; no Python, packages or MariaDB, and search engines kept out.
+    extensions, a private/ folder; no MariaDB, and search engines kept out.
     Returns False if the usual folder can't be used, so it has to be asked."""
     a = L.a
     if not a['SITE_ROOT']:
@@ -1731,7 +1751,7 @@ def defaults(L):
         say(f'The site\'s code keeps its data (a SQLite database, say) in {private}/, where visitors')
         say("can't open it. That folder already exists and has files in it.")
         a['PRIVATE'] = 'yes' if ask_yn('Keep private/ from visitors from now on?', True) else 'no'
-    for key, value in (('PHP_EXTRAS', 'yes'), ('PRIVATE', 'yes'), ('PACKAGES', 'no')):
+    for key, value in (('PHP_EXTRAS', 'yes'), ('PRIVATE', 'yes')):
         if a[key] == '':
             a[key] = value
     return True
@@ -1739,7 +1759,7 @@ def defaults(L):
 
 def settings_questions(L):
     a = L.a
-    while True:
+    while not L.funnel():
         d = ask('Domain for the editor (a second name for this server)', a['EDITOR_DOMAIN']).lower()
         if not valid_domain(d):
             warn("that doesn't look like a domain name")
@@ -1760,14 +1780,8 @@ def settings_questions(L):
     if a['PHP'] == 'yes':
         say('Most PHP tutorials expect a few extensions that php-fpm leaves out: ' + ', '.join(PHP_EXTRAS) + '.')
         a['PHP_EXTRAS'] = 'yes' if ask_yn('Install them?', a['PHP_EXTRAS'] != 'no') else 'no'
-    say('Python runs as a Flask app: app.py in the site folder answers every address that isn\'t a file.')
-    a['PYTHON'] = 'yes' if ask_yn('Run Python on the site?', a['PYTHON'] == 'yes') else 'no'
     defaults(L)   # a new folder, or code to run, may bring the private/ question
     if L.runs_code():
-        say('Packages: list them in ' + ' or '.join(
-            f for f, on in (('composer.json', L.on('PHP')), ('requirements.txt', L.on('PYTHON'))) if on)
-            + ' and save; they are installed a few seconds later.')
-        a['PACKAGES'] = 'yes' if ask_yn('Install packages that way?', a['PACKAGES'] == 'yes') else 'no'
         if L.private():
             say('MariaDB is a MySQL database server, for tutorials that use MySQL; it needs about 100 MB of memory.')
             say('(SQLite needs no server: a file in private/ is enough.)')
@@ -1782,7 +1796,7 @@ def site_problems(L):
     # Another nginx file already serving one of the names: pagepotter can take it over.
     ours = L.domains()
     takeover = []
-    found = others_serving(ours)
+    found = {} if L.funnel() else others_serving(ours)   # (behind Funnel nginx uses ports of its own)
     for path, names in found.items():   # first the ones that can't be taken over, before asking anything
         problem = takeover_problem(path, names, ours)
         if problem:
@@ -1810,29 +1824,27 @@ def site_problems(L):
 
 def lets_encrypt_registration(L):
     """certbot register's options, when this server has no Let's Encrypt account yet and needs one."""
-    if all(cert_exists(d) for d in L.domains()) or lets_encrypt_account_exists():
+    if L.funnel() or all(cert_exists(d) for d in L.domains()) or lets_encrypt_account_exists():
         return None
     step("Let's Encrypt")
     say("Certificates come from Let's Encrypt. Their terms: https://letsencrypt.org/repository/")
     if not ask_yn("Do you agree to the Let's Encrypt Subscriber Agreement?", True):
         raise Stop("certificates are needed for the editor's login; stopping here")
-    while True:
-        email = ask('Email for certificate expiry warnings (optional, Enter to skip)')
-        if not email or re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
-            break
-        warn("that doesn't look like an email address")
-    return ['--email', email] if email else ['--register-unsafely-without-email']
+    # No email: Let's Encrypt stopped sending expiry warnings in June 2025 (renewals are automatic,
+    # and the editor warns when a certificate runs low).
+    return ['--register-unsafely-without-email']
 
 
 def describe(L):
     a = L.a
-    say(f'website:  https://{a["SITE_DOMAIN"]}  ->  {a["SITE_ROOT"]}')
-    say(f'editor:   https://{a["EDITOR_DOMAIN"]}' + (f'  (runs as {a["OWNER"]})' if a['OWNER'] else ''))
+    say(f'website:  {L.site_url()}  ->  {a["SITE_ROOT"]}')
+    say(f'editor:   {L.editor_url()}' + (f'  (runs as {a["OWNER"]})' if a['OWNER'] else ''))
+    if L.funnel():
+        say('reached through Tailscale Funnel')
     php = 'no' if a['PHP'] != 'yes' else ('yes, with the common extensions' if a['PHP_EXTRAS'] == 'yes' else 'yes')
-    say(f"PHP: {php}    Python: {a['PYTHON']}    search engines: "
+    say(f"PHP: {php}    search engines: "
         + ('may find the site' if a['INDEXABLE'] == 'yes' else 'kept out'))
-    extras = [x for x, on in (('a private/ folder', L.private()), ('packages from a file', L.packages()),
-                              ('MariaDB', L.mariadb())) if on]
+    extras = [x for x, on in (('a private/ folder', L.private()), ('MariaDB', L.mariadb())) if on]
     if extras:
         say('with ' + ', '.join(extras))
 
@@ -1871,15 +1883,17 @@ def ready_for_apply(L):
         raise Stop(f'pagepotter is not set up yet. Run: {setup}')
     if not (valid_domain(a['SITE_DOMAIN']) and valid_domain(a['EDITOR_DOMAIN']) and valid_root(a['SITE_ROOT'])):
         raise Stop(f'{L.conf_file} looks damaged. Run: {setup}')
-    if a['EXISTING_SITE'] == 'yes':
-        raise Stop("pagepotter now looks after the site's nginx settings too, so it needs your OK once. Run: " + setup)
     if not os.path.isdir(P(a['SITE_ROOT'])):
         raise Stop(f"the site folder {a['SITE_ROOT']} is missing. Run: {setup}")
-    for path in others_serving(L.domains()):
-        raise Stop(f'nginx now also serves one of the names of https://{a["SITE_DOMAIN"]} with {path}. Run: {setup}')
-    for d in L.domains():
-        if not cert_exists(d):
-            raise Stop(f'there is no certificate for {d}. Run: {setup}')
+    if L.funnel():
+        if not shutil.which('tailscale'):
+            raise Stop(f'the site is reached through Tailscale Funnel, but Tailscale is missing. Run: {setup}')
+    else:
+        for path in others_serving(L.domains()):
+            raise Stop(f'nginx now also serves one of the names of {L.site_url()} with {path}. Run: {setup}')
+        for d in L.domains():
+            if not cert_exists(d):
+                raise Stop(f'there is no certificate for {d}. Run: {setup}')
     if not has_login(L):
         raise Stop(f'there is no editor login for {a["EDITOR_DOMAIN"]} yet. Run: sudo pagepotter password')
 
@@ -1888,7 +1902,6 @@ def back_to(commit):
     """After a failed update: the previous code again, which matches the restored settings."""
     if git('reset', '--hard', '--quiet', commit, check=False).returncode == 0:
         warn(f'went back to the previous version of pagepotter ({commit[:7]})')
-        restart_python_units()
 
 
 def cmd_apply(args):
@@ -1915,10 +1928,12 @@ def cmd_update(args):
     lock()
     step('Getting the newest pagepotter')
     before = git('rev-parse', 'HEAD').stdout.strip()
-    r = git('pull', '--ff-only', check=False)
-    if r.returncode != 0:
-        raise Stop(f'git pull failed in {CODE_DIR}:\n{r.stdout.strip()}\n'
-                   f"(files changed by hand there? 'git -C {CODE_DIR} status' shows them)")
+    tag = signed_release()
+    if tag:
+        r = git('merge', '--ff-only', '--quiet', tag + '^{commit}', check=False)
+        if r.returncode != 0:
+            raise Stop(f'git merge failed in {CODE_DIR}:\n{r.stdout.strip()}\n'
+                       f"(files changed by hand there? 'git -C {CODE_DIR} status' shows them)")
     after = git('rev-parse', 'HEAD').stdout.strip()
     if after == before:
         ok(f'pagepotter {version()} is up to date')
@@ -1926,7 +1941,7 @@ def cmd_update(args):
             return 0
         return cmd_apply([])
     log = git('log', '--oneline', '--no-decorate', f'{before}..{after}').stdout.strip()
-    ok('updated to ' + version())
+    ok(f'updated to {version()}, a release signed by its maker')
     for line in log.splitlines():
         say('  ' + line)
     # The new code sets itself up; if that fails, it goes back to this version.
@@ -1934,13 +1949,35 @@ def cmd_update(args):
     os.execv(sys.executable, [sys.executable, '-I', SRC + '/pagepotter', 'apply', '--after-update', before])
 
 
+def signed_release():
+    """The newest release (vX.Y.Z) newer than this copy, once its tag is checked: signed with a key
+    in this copy's allowed_signers, and following this copy. None when there's nothing newer.
+    So whoever could push to GitHub without the maker's key still can't change servers."""
+    r = git('fetch', '--quiet', '--force', '--tags', 'origin', check=False, timeout=180)
+    if r.returncode != 0:
+        raise Stop(f"couldn't get the newest pagepotter from GitHub:\n{r.stdout.strip()}")
+    newer = [t for t in git('tag', '--list', 'v*').stdout.split() if (release_number(t) or ()) > installed_number()]
+    if not newer:
+        return None
+    tag = max(newer, key=release_number)
+    # (allowed_signers is still this copy's: fetching doesn't change the files here)
+    r = git('-c', 'gpg.ssh.allowedSignersFile=' + SIGNERS, 'verify-tag', tag, check=False)
+    if r.returncode != 0:
+        raise Stop(f"{tag} isn't signed with a key in {SIGNERS}, so it isn't installed "
+                   f'(pagepotter stays at {version()}):\n{r.stdout.strip()}\nSee "Signed releases" in docs/security.md.')
+    if git('merge-base', '--is-ancestor', 'HEAD', tag, check=False).returncode != 0:
+        raise Stop(f"{tag} doesn't follow the version here ('git -C {CODE_DIR} status' shows changes made by hand)")
+    ok(f'{tag} is signed with a key in {SIGNERS}')
+    return tag
+
+
 def cmd_password(args):
     need_root()
     need_terminal()
     L = the_learner()
     if not L.a['OWNER']:
-        raise Stop(f'https://{L.a["EDITOR_DOMAIN"]} is not set up yet. Run: {setup_command()}')
-    step(f'Login for https://{L.a["EDITOR_DOMAIN"]}')
+        raise Stop(f'{L.editor_url()} is not set up yet. Run: {setup_command()}')
+    step(f'Login for {L.editor_url()}')
     user, password = ask_login()
     write_login(L, user, password, group_of(L.a['OWNER']))
 
@@ -1955,9 +1992,6 @@ def cmd_status(args):
     for r in disabled_records():
         if any(d in L.domains() for d in r.get('domains', [])):
             say(f"took over: {r['from']} (kept as {r['to']})")
-    if L.a['EXISTING_SITE'] == 'yes':
-        warn(f'set up by pagepotter 0.1 for a site another nginx file serves; run: {setup_command()}')
-        return 2
     return 2 if checks(L, mark=nginx_mark(L)) else 0
 
 
@@ -1966,34 +2000,125 @@ def site_backups(L):
     return sorted(glob.glob(P(L.backups + '/*.tar.gz')))
 
 
-def cmd_backup_sites(args):
-    """Run every night by pagepotter-backup.timer: the site's files as a .tar.gz, the newest
-    KEEP_SITE_BACKUPS kept. vendor/ is left out: composer installs it again from composer.json."""
-    need_root()
-    L = the_learner()
+def sqlite_snapshot(path, tmp):
+    """A clean copy of a SQLite database, taken through SQLite itself so it's never caught halfway
+    through a write; None when the file isn't one (or can't be read that way: copy it as it is)."""
+    if not path.lower().endswith(('.db', '.sqlite', '.sqlite3', '.db3')):
+        return None
+    try:
+        import sqlite3
+        with open(path, 'rb') as f:
+            if f.read(16) != b'SQLite format 3\x00':
+                return None
+        dest = os.path.join(tmp, secrets.token_hex(8))
+        src = sqlite3.connect(f'file:{urllib.parse.quote(path)}?mode=ro', uri=True, timeout=30)
+        try:
+            copy = sqlite3.connect(dest)
+            src.backup(copy)   # waits while the site's code is writing
+            copy.close()
+        finally:
+            src.close()
+        return dest
+    except Exception:   # no sqlite3 module, a database in WAL mode on a read-only disk, ...: copy the file
+        return None
+
+
+def copy_site(L):
+    """Tonight's copy of the site's files. Returns (ok, message)."""
     root = L.a['SITE_ROOT']
-    if not (valid_root(root) and os.path.isdir(P(root))):
-        raise Stop(f'the site folder {root} is missing')
-    names = sorted(n for n in os.listdir(P(root)) if n != 'vendor')   # paths in the copy: index.html, images/...
-    if not names:
-        say('the site folder is empty, nothing to copy')
-        return 0
+    top = P(root)
+    if not (valid_root(root) and os.path.isdir(top)):
+        return False, f'the site folder {root} is missing'
     if not os.path.isdir(P(L.backups)):   # setup makes it; until then only root can read the copies
         os.makedirs(P(L.backups), mode=0o700)
+    entries, size = [], 0   # folders before what's in them
+    for folder, dirs, names in os.walk(top):
+        if folder != top:
+            entries.append(folder)
+        dirs.sort()
+        linked = [d for d in dirs if os.path.islink(os.path.join(folder, d))]   # copied as links, not followed
+        for n in sorted(names) + linked:
+            if not (n.startswith('.~') and n.endswith('.tmp')):   # the editor's half-saved files
+                entries.append(os.path.join(folder, n))
+                try:
+                    size += os.lstat(entries[-1]).st_size
+                except OSError:
+                    pass
+    free = shutil.disk_usage(P(L.backups)).free
+    if free < size + SPARE_DISK:
+        return False, (f'skipped: the disk has {free // 2**20} MB free, and a copy of the site ({size // 2**20} MB) '
+                       f'would leave less than {SPARE_DISK // 2**20} MB')
     dest = L.backups + time.strftime('/%Y-%m-%d.tar.gz')
-    part = dest + '.part'
-    r = run(['tar', '-czf', P(part), '--exclude=.~*.tmp', '--warning=no-file-changed', '-C', P(root), '--', *names],
-            check=False, capture=True, merge=True)
-    # 1: a file changed while tar read it (the site's code was writing); the copy is still good.
-    if r.returncode not in (0, 1) or not os.path.isfile(P(part)):
-        if os.path.exists(P(part)):
-            os.unlink(P(part))
-        raise Stop(f'the copy failed: {r.stdout.strip()[-500:]}')
-    os.replace(P(part), P(dest))
+    part = P(dest + '.part')
+    skipped = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp, \
+                tarfile.open(part, 'w:gz', format=tarfile.GNU_FORMAT, compresslevel=6) as tar:
+            for path in entries:
+                rel = os.path.relpath(path, top)
+                try:
+                    snapshot = None if os.path.islink(path) or os.path.isdir(path) else sqlite_snapshot(path, tmp)
+                    if snapshot:
+                        info = tar.gettarinfo(path, rel)
+                        info.size = os.path.getsize(snapshot)
+                        with open(snapshot, 'rb') as f:
+                            tar.addfile(info, f)
+                    else:
+                        tar.add(path, arcname=rel, recursive=False)
+                except OSError:   # gone, or changing while it was read: the rest is still worth having
+                    skipped.append(rel)
+        os.replace(part, P(dest))
+    except (OSError, tarfile.TarError) as e:
+        if os.path.exists(part):
+            os.unlink(part)
+        return False, f'the copy failed: {e}'
     for old in site_backups(L)[:-KEEP_SITE_BACKUPS]:
         os.unlink(old)
-    ok(f'{dest} ({os.path.getsize(P(dest)) // 1024} KB)')
-    return 0
+    message = f'{dest} ({os.path.getsize(P(dest)) // 1024} KB)'
+    if skipped:
+        message += f'; {len(skipped)} file(s) changed while being copied and are missing: ' + ', '.join(skipped[:5])
+    return True, message
+
+
+def release_number(tag):
+    """vX.Y.Z as (X, Y, Z), or None for other tags."""
+    m = re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)', tag)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def installed_number():
+    return tuple(int(x) for x in re.findall(r'\d+', version().split(' ')[0])[:3] or [0])
+
+
+def newest_release():
+    """The newest pagepotter release on GitHub (vX.Y.Z) if it's newer than this one, else ''."""
+    r = git('ls-remote', '--tags', '--refs', 'origin', 'refs/tags/v*', check=False, timeout=60)
+    found = [t for t in re.findall(r'refs/tags/(\S+)$', r.stdout or '', re.M) if release_number(t)]
+    if r.returncode != 0 or not found:
+        return ''
+    newest = max(found, key=release_number)
+    return newest if release_number(newest) > installed_number() else ''
+
+
+def cmd_nightly(args):
+    """Run every night by pagepotter-backup.timer (and by hand: sudo pagepotter nightly): copy the
+    site's files (the newest KEEP_SITE_BACKUPS stay), then write health.json next to the copies,
+    for the editor: how the copy went, disk space, the certificates, a newer pagepotter."""
+    need_root()
+    L = the_learner()
+    copied, message = copy_site(L)
+    (ok if copied else warn)(message)
+    disk = shutil.disk_usage(P(L.a['SITE_ROOT']) if os.path.isdir(P(L.a['SITE_ROOT'])) else P('/'))
+    health = {'time': int(time.time()), 'version': version(),
+              'backup': {'ok': copied, 'message': message},
+              'disk': {'free': disk.free, 'total': disk.total},
+              'certificates': {} if L.funnel() else {d: cert_days(d) for d in L.domains()},
+              'update': newest_release()}
+    if os.path.isdir(P(L.backups)):
+        write(L.backups + '/health.json', json.dumps(health, indent=2) + '\n', mode=0o640)
+    if health['update']:
+        say(f"pagepotter {health['update']} is out: sudo pagepotter update")
+    return 0 if copied else 1
 
 
 def describe_backups(L):
@@ -2003,6 +2128,15 @@ def describe_backups(L):
         say(f'backups: {len(copies)} in {L.backups}/, the newest from {newest} (the editor has them under Backups)')
     else:
         say(f'backups: none yet; the first copy goes to {L.backups}/ tonight')
+    try:
+        health = json.loads(read(L.backups + '/health.json'))
+    except ValueError:
+        return
+    backup = health.get('backup') or {}
+    say('nightly job: last ran ' + time.strftime('%Y-%m-%d %H:%M', time.localtime(health.get('time', 0)))
+        + ('' if backup.get('ok') else f", and the copy didn't work: {backup.get('message')}"))
+    if health.get('update'):
+        say(f"pagepotter {health['update']} is out: sudo pagepotter update")
 
 
 def remove_learner(L, remove_site, v):
@@ -2019,12 +2153,10 @@ def remove_learner(L, remove_site, v):
             remove(path)
         for d in pool_dirs():
             remove(f'{d}/{L.prefix}-site.conf')
-    # The Python app and the package installs run pagepotter's own code, so they go either way.
-    units = [disable(u) for u in (L.python_unit, L.packages_unit + '.path', L.packages_unit + '.service')]
-    if any(units):
+    if L.funnel():
+        funnel(L, False, ['editor'] + (['site'] if remove_site else []))
+    if remove_site and disable(L.php_unit):   # (if the site stays, so does its PHP)
         run(['systemctl', 'daemon-reload'], check=False)
-        if units[0] and not remove_site:
-            warn("the site's Python app is switched off: it needs pagepotter. Its PHP and files keep working.")
     keep = []
     for r in disabled_records():
         if not all(d in released for d in r.get('domains', [])):
@@ -2049,14 +2181,14 @@ def cmd_uninstall(args):
     a = L.a
     editor, site = a['EDITOR_DOMAIN'], a['SITE_DOMAIN']
     step('Removing pagepotter')
-    where = f' at https://{editor}' if editor else ''
+    where = f' at {L.editor_url()}' if editor else ''
     if not ask_yn(f"Remove the editor{where}? The site's files stay.", False):
         return 0
     site_back = [r['from'] for r in disabled_records() if site and site in r.get('domains', [])]
     remove_site = False
     if os.path.lexists(P(L.ngx_site)):
         comes_back = f' ({", ".join(site_back)} comes back)' if site_back else ''
-        remove_site = ask_yn(f"Also stop serving https://{site}{comes_back}? Its files stay in {a['SITE_ROOT']}.",
+        remove_site = ask_yn(f"Also stop serving {L.site_url()}{comes_back}? Its files stay in {a['SITE_ROOT']}.",
                              False)
     lock()
     v = php_version()
@@ -2072,14 +2204,13 @@ def cmd_uninstall(args):
     for path in (L.editor_conf, L.login_file, L.state_dir, L.editor_tmp):
         remove(path)
     if remove_site:
-        for path in (L.site_tmp, L.log_dir, L.venv, L.conf_file, L.mariadb_file):
+        for path in (L.site_tmp, L.log_dir, L.conf_file, L.mariadb_file, L.php_conf):
             remove(path)
     if keep:
         write(DISABLED_LIST, json.dumps(keep, indent=2) + '\n')
     else:
         remove(DISABLED_DIR)
-    for path in (CMD_LINK, OLD_UPDATE_CMD):
-        remove(path)
+    remove(CMD_LINK)
     if remove_site:
         for path in (RENEW_HOOK, CONF_DIR, LOGROTATE, NGX_SSL):
             remove(path)
@@ -2091,12 +2222,12 @@ def cmd_uninstall(args):
     say("Left in place: the site's files, the Let's Encrypt certificates (certbot delete --cert-name <domain>),")
     say(f'the users {L.default_owner} / {L.site_user} if pagepotter made them (userdel <name>), backups in {BACKUP_DIR}')
     say(f'and the copies of the site in {SITE_BACKUP_DIR},')
-    say('the MariaDB database if there was one, and nginx, PHP, Python and certbot themselves.')
+    say('the MariaDB database if there was one, and nginx, PHP and certbot themselves.')
     return 0
 
 
 COMMANDS = {'setup': cmd_setup, 'update': cmd_update, 'apply': cmd_apply, 'status': cmd_status,
-            'password': cmd_password, 'uninstall': cmd_uninstall, 'backup-sites': cmd_backup_sites}
+            'password': cmd_password, 'uninstall': cmd_uninstall, 'nightly': cmd_nightly}
 
 
 def main():

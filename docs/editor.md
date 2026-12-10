@@ -70,8 +70,8 @@ With suggestions on, a list appears while typing:
 - in HTML (also in `.php` files), tag names, attributes and their values, and the closing tag after `</`
 - in CSS, property names and values
 - in PHP code, common functions, and the variables already used in the file
-- in Python and JavaScript, the words already used in the file
-- in JSON (`composer.json`, say), mistakes are underlined as you type
+- in JavaScript, the words already used in the file
+- in JSON, mistakes are underlined as you type
 
 Hovering a tag or a CSS property shows what it does. Ctrl+Space opens the list by hand, unless suggestions are off.
 
@@ -98,29 +98,33 @@ Every night the server copies the whole site, and keeps the last 7 copies. **Bac
 - **Open** shows the files in that copy. Type part of a name to find one, then **Put back** copies it into the site as it was that day. That also brings back a file that was deleted, or a picture that got replaced. If the file is there now, a text file's current content goes to its History first, so that can come back too.
 - **⤓ .zip** downloads the whole copy.
 
-`vendor/` isn't in the copies (composer installs it again from `composer.json`); `private/` is.
+`private/` is in the copies too.
 
 ## Errors
 
-When the site's PHP, Python or the web server runs into a problem, it shows up under **Errors**, newest first, along with what package installs and `print()` say. After the preview reloads, the button shows how many are new. This is where to look when a page stays blank or says "500 Internal Server Error". Visits that pagepotter turns away on purpose aren't listed: bots try addresses like `/.git/config` or `/.env` on every website, and the server refuses them.
+When the site's PHP or the web server runs into a problem, it shows up under **Errors**, newest first. So do the problems of the pages in the preview: JavaScript errors (`prices is not defined`, say), and pictures, scripts or stylesheets that don't load (often a name whose capital letters differ from the file's). After the preview reloads, the button shows how many are new. This is where to look when a page stays blank, says "500 Internal Server Error", or a button does nothing. Visits that pagepotter turns away on purpose aren't listed: bots try addresses like `/.git/config` or `/.env` on every website, and the server refuses them.
 
-Each error says when it happened and, for the common ones, what it usually means in plain English. Click one that names a file and line to jump there. **Clear** hides the ones listed now.
+Each error says when it happened and, for the common ones, what it usually means in plain English. Click one that names a file and line to jump there. **Clear** hides the ones listed now. A page's JavaScript errors are listed until the page loads again: fix the mistake, save, and they're gone if it's fixed.
+
+Only pages open in the preview report their JavaScript errors, and only pages with a `<head>`: the web server adds the small script that does it after `<head>`, and only for the preview (visitors get the page as it is).
+
+The server doesn't send email, so a contact form that calls PHP's `mail()` sends nothing. Those calls show up here too, with a hint: save the messages in `private/` instead.
+
+## The server
+
+The server copies the site and checks itself every night. When something needs whoever looks after it (a backup that didn't work, a disk nearly full, a certificate that isn't renewing, a new version of pagepotter), **⚠ Server** shows up at the bottom, next to **Errors**, with what to run on the server. While all is well, it isn't there.
+
+## A page for missing addresses
+
+Make a `404.html` at the top of the site, and it's what visitors see at an address that doesn't exist, instead of the web server's plain "404 Not Found".
 
 ## The private folder and databases
 
-When the site runs PHP or Python, it has a folder called **private 🔒**. Visitors can't open it, and it's the only place the site's code may write files: keep a SQLite database there, or the messages a guestbook form saves. The file list leaves it out while it's empty, so it shows up once the code has saved something there (or when you make a folder called `private` yourself, to put a file in it by hand).
+When the site runs PHP, it has a folder called **private 🔒**. Visitors can't open it, and it's the only place the site's code may write files: keep a SQLite database there, or the messages a guestbook form saves. The file list leaves it out while it's empty, so it shows up once the code has saved something there (or when you make a folder called `private` yourself, to put a file in it by hand).
 
 Click a SQLite database (a `.db`, `.sqlite` or `.sqlite3` file) to look inside: its tables, how many rows each has, and a box for `SELECT` queries. The editor only looks; the site's code is what changes the database.
 
 If the site has MariaDB, `private/database.txt` holds its login.
-
-## Python
-
-If the site runs Python, `app.py` is a Flask app, and every address that isn't a file goes to it. A folder with an `index.html` (or `index.php`) shows that page instead, so the home page goes to the app only when there's no `index.html` next to `app.py`. Saving a `.py` file starts the app again, and the preview reloads a moment later. Mistakes show on the page and under Errors, with only the lines from the site's own files; so does what `print()` prints.
-
-## Packages
-
-If packages are on, list what the site needs and save: `composer.json` for PHP (then `require __DIR__ . '/vendor/autoload.php';` in the code), `requirements.txt` for Python. The server installs them a few seconds later, and what the install says shows under Errors.
 
 ## Paths and pictures
 

@@ -10,11 +10,12 @@
 # Python, JavaScript, JSON, Markdown, SQL, XML/SVG), Emmet for HTML and CSS, and GitHub's light
 # and dark themes. JavaScript gets colours but not the TypeScript helper behind VS Code's
 # JavaScript suggestions: that helper alone takes about 95 MB in the browser. The other 70-odd
-# languages Monaco has are left out too.
+# languages Monaco has are left out too, and so are the parts of Monaco that nothing here uses
+# (see build.mjs below): about 135 KB less to download.
 set -euo pipefail
 
 MONACO=0.58.0
-BUILD=2
+BUILD=3
 EMMET=5.7.0           # emmet-monaco-es
 GITHUB_THEME=6.3.5    # github-vscode-theme, with the colours of @primer/primitives 7.10.0
 ESBUILD=0.27.7
@@ -116,10 +117,44 @@ self.emmetMonaco = { emmetHTML, emmetCSS };
 self.monacoHtml = { registerHTMLLanguageService };   // HTML suggestions in .php files too
 EOF
 
+# Monaco's HTML, CSS and JSON support imports every editor feature Monaco has (through
+# vs/internal/common/workers.js), so leaving features out of pp-features.js isn't enough. These
+# are replaced by empty modules instead: what they do needs something no language here offers
+# (inline completions, code lenses, inlay hints, semantic tokens) or nobody here uses it (the GPU
+# renderer's actions, the floating menu, the minimap's section headers, the token inspector, and
+# the diff editors, which only remain as empty classes for the code that names them).
+cat > build.mjs <<'EOF'
+import * as esbuild from 'esbuild';
+const EMPTY = [
+  /contrib\/inlineCompletions\/browser\/inlineCompletions\.contribution\.js$/, /contrib\/suggest\/browser\/suggestInlineCompletions\.js$/,
+  /contrib\/codelens\/browser\/codelensController\.js$/, /contrib\/inlayHints\/browser\/inlayHintsContribution\.js$/,
+  /contrib\/semanticTokens\/browser\/(viewport|document)SemanticTokens\.js$/, /contrib\/gpu\/browser\/gpuActions\.js$/,
+  /contrib\/floatingMenu\/browser\/floatingMenu\.contribution\.js$/, /contrib\/sectionHeaders\/browser\/sectionHeaders\.js$/,
+  /standalone\/browser\/inspectTokens\/inspectTokens\.js$/, /contrib\/structuralDiff\/common\/structuralDiff\.contribution\.js$/,
+  /contrib\/diffEditorBreadcrumbs\/browser\/contribution\.js$/, /widget\/diffEditor\/diffEditor\.contribution\.js$/,
+];
+const CLASSES = {
+  'widget/diffEditor/diffEditorWidget.js': 'export class DiffEditorWidget {}',
+  'widget/multiDiffEditor/multiDiffEditorWidget.js': 'export class MultiDiffEditorWidget {}',
+};
+await esbuild.build({
+  entryPoints: ['entry.js'], outfile: process.argv[2] + '/monaco.js', bundle: true, minify: true, format: 'iife',
+  target: 'es2022', legalComments: 'none', logLevel: 'error', logOverride: { 'empty-import-meta': 'silent' },
+  loader: { '.ttf': 'file' }, assetNames: '[name]',
+  plugins: [{ name: 'leave-out', setup(build) {
+    build.onLoad({ filter: /\.js$/ }, ({ path }) => {
+      if (EMPTY.some((re) => re.test(path))) return { contents: '', loader: 'js' };
+      for (const [end, code] of Object.entries(CLASSES)) if (path.endsWith(end)) return { contents: code, loader: 'js' };
+      return undefined;
+    });
+  } }],
+});
+EOF
+
 rm -rf "$out"
 mkdir -p "$out"
+node build.mjs "$out"
 common=(--bundle --minify --format=iife --target=es2022 --legal-comments=none --log-level=error --log-override:empty-import-meta=silent)
-node_modules/.bin/esbuild entry.js "${common[@]}" --outfile="$out/monaco.js" --loader:.ttf=file --asset-names='[name]'
 for worker in editor/editor language/html/html language/css/css language/json/json; do
     node_modules/.bin/esbuild "$vs/$worker.worker.js" "${common[@]}" --outfile="$out/${worker##*/}.worker.js"
 done

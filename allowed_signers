@@ -1,0 +1,3 @@
+# The keys pagepotter releases are signed with. "sudo pagepotter update" installs a release only
+# when its tag is signed with one of the keys in the copy it runs from (see docs/security.md).
+pagepotter namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJu/QJNPqiHWm4YtR17GtH0nkzUeT/jh1AU+ocltObcX
